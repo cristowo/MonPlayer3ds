@@ -494,11 +494,17 @@ int main() {
     const float SONG_X_W    = 14.f;   // ancho del boton X por cancion
     const float SONG_X_X    = SONG_SB_X - SONG_X_W - 1.f; // 299
 
-    // Selector (pantalla superior, sin cambios)
-    const int   SEL_COLS = 3;
-    const float SEL_CELL = 110.f, SEL_ICON = 96.f;
-    const float SEL_X0   = 28.f,  SEL_Y0   = 30.f;
-    int selIndex = 0;
+    // Selector (pantalla superior — grid de playlists con scroll)
+    const int   SEL_COLS         = 3;
+    const float SEL_CELL         = 110.f, SEL_ICON = 96.f;
+    const float SEL_X0           = 28.f,  SEL_Y0   = 30.f;
+    const int   SEL_VISIBLE_ROWS = 2;     // filas visibles en la pantalla superior
+    int selIndex     = 0;
+    int selScrollRow = 0;   // primera fila visible (scroll del grid)
+
+    // Panel inferior del selector: 0=menu, 1=atajos, 2=acerca de
+    int selBotView = 0;
+    int selBotBtn  = 0;   // boton resaltado en view 0 (navegacion por D-pad)
 
     // -----------------------------------------------------------------------
     // Estado de animacion / UI
@@ -865,7 +871,14 @@ int main() {
 
         // == SELECTOR ==
         if (screen == Screen::Selector) {
-            int total = (int)catalog.size();
+            int total    = (int)catalog.size();
+            int totalRows = (total + SEL_COLS - 1) / SEL_COLS;
+
+            Color acc = theme.getColor("color.accent",   Color(82,196,162));
+            Color txt = theme.getColor("color.text",     Color(238,238,238));
+            Color dim = theme.getColor("color.text_dim", Color(130,130,145));
+
+            // -- Atajo rapido SELECT -> Ajustes --
             if (kDown & KEY_SELECT) {
                 teInit(teState, theme);
                 screen = Screen::ThemeEditor;
@@ -877,70 +890,260 @@ int main() {
                 C3D_FrameEnd(0);
                 continue;
             }
-            if (total > 0) {
-                if (kDown & KEY_RIGHT) selIndex = (selIndex+1)%total;
-                if (kDown & KEY_LEFT)  selIndex = (selIndex-1+total)%total;
-                if (kDown & KEY_DOWN)  selIndex = selIndex+SEL_COLS < total ? selIndex+SEL_COLS : selIndex;
-                if (kDown & KEY_UP)    selIndex = selIndex-SEL_COLS >= 0 ? selIndex-SEL_COLS : selIndex;
+
+            // -- Panel inferior: B vuelve al menu desde sub-vistas --
+            if ((kDown & KEY_B) && selBotView != 0) {
+                selBotView = 0;
+            }
+
+            // -- Navegacion D-pad: SIEMPRE mueve el grid superior --
+            if (total > 0 && selBotView == 0) {
+                if (kDown & KEY_RIGHT) selIndex = (selIndex + 1) % total;
+                if (kDown & KEY_LEFT)  selIndex = (selIndex - 1 + total) % total;
+                if (kDown & KEY_DOWN)  selIndex = (selIndex + SEL_COLS < total) ? selIndex + SEL_COLS : selIndex;
+                if (kDown & KEY_UP)    selIndex = (selIndex - SEL_COLS >= 0)    ? selIndex - SEL_COLS : selIndex;
                 if (kDown & KEY_A)     { openPlaylist((size_t)selIndex); screen = Screen::Player; touchActivePrev = true; }
             }
+
+            // -- Ajuste de scroll para seguir al cursor --
+            {
+                int curRow = selIndex / SEL_COLS;
+                if (curRow >= selScrollRow + SEL_VISIBLE_ROWS) selScrollRow = curRow - SEL_VISIBLE_ROWS + 1;
+                if (curRow <  selScrollRow)                    selScrollRow = curRow;
+                if (selScrollRow < 0) selScrollRow = 0;
+                int maxScroll = totalRows - SEL_VISIBLE_ROWS;
+                if (selScrollRow > maxScroll) selScrollRow = (maxScroll > 0) ? maxScroll : 0;
+            }
+
+            // -- Toque en pantalla inferior (320x240 = touchscreen) --
             touchPosition ts; hidTouchRead(&ts);
             if (kDown & KEY_TOUCH) {
-                for (int i = 0; i < total; ++i) {
-                    int c=i%SEL_COLS, r=i/SEL_COLS;
-                    float cx=SEL_X0+c*SEL_CELL, cy=SEL_Y0+r*SEL_CELL;
-                    if (ts.px>=cx && ts.px<cx+SEL_ICON && ts.py>=cy && ts.py<cy+SEL_ICON) {
-                        selIndex=i; openPlaylist((size_t)i); screen=Screen::Player; touchActivePrev=true; break;
+                int tx2 = ts.px, ty2 = ts.py;
+
+                if (selBotView == 0) {
+                    // Botones del menu
+                    static const float kBtnY[3] = {28.f, 94.f, 160.f};
+                    static const float kBtnH    = 56.f;
+                    for (int i = 0; i < 3; ++i) {
+                        if (tx2 >= 10 && tx2 < 310 &&
+                            ty2 >= (int)kBtnY[i] && ty2 < (int)(kBtnY[i] + kBtnH)) {
+                            if (i == 0) {
+                                teInit(teState, theme);
+                                screen = Screen::ThemeEditor;
+                                C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+                                C2D_TargetClear(top, cBgTop.abgr()); C2D_SceneBegin(top);
+                                teDrawTop(textBuf, teState);
+                                C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
+                                teDrawBot(textBuf, teState);
+                                C3D_FrameEnd(0);
+                                goto selContinue;
+                            } else {
+                                selBotView = i;  // 1=atajos, 2=acerca de
+                            }
+                        }
                     }
+                } else {
+                    // Boton volver (en sub-vistas)
+                    if (ty2 >= 220 && tx2 >= 10 && tx2 < 310)
+                        selBotView = 0;
                 }
             }
+
             clock += DT;
 
+            // ================================================================
+            // RENDER PANTALLA SUPERIOR (400x240) — grid con scroll
+            // ================================================================
             C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
             C2D_TargetClear(top, cBgTop.abgr()); C2D_SceneBegin(top);
-            Color acc = theme.getColor("color.accent",   Color(82,196,162));
-            Color txt = theme.getColor("color.text",     Color(238,238,238));
-            Color dim = theme.getColor("color.text_dim", Color(130,130,145));
-            // Hay playlists reales si hay mas de 1 entrada (la 0 es siempre favoritos)
-            bool hasRealPlaylists = (catalog.size() > 1);
-            if (!hasRealPlaylists && favDB.count() == 0) {
-                C2D_Text tx; C2D_TextBufClear(textBuf);
-                C2D_TextParse(&tx, textBuf, "No hay playlists en sdmc:/music3ds/playlists/");
-                C2D_TextOptimize(&tx);
-                C2D_DrawText(&tx, C2D_WithColor, 20, 108, 0.5f, 0.48f, 0.48f, dim.abgr());
-            }
-            for (int i = 0; i < total; ++i) {
-                const PlaylistEntry* pe = catalog.at(i);
-                int col=i%SEL_COLS, row=i/SEL_COLS;
-                float cx=SEL_X0+col*SEL_CELL, cy=SEL_Y0+row*SEL_CELL;
-                bool sel=(i==selIndex);
-                if (sel) drawRoundRectBorder(cx-5,cy-5,0.3f,SEL_ICON+10,SEL_ICON+10,
-                                              6.f,0xFF282836,acc.abgr(),2.f);
-                {
-                    const LoadedImage& iconImg = pe->hasIcon() ? pe->icon : defaultPlaylistImg;
-                    uiDrawGridTile(iconImg, cx, cy, 0.5f, SEL_ICON, 6.f, 0xFF30303E, 3.f, 3.f);
-                }
-            }
+
+            // Header
+            C2D_DrawRectSolid(0, 0, 0.2f, 400.f, 26.f, C2D_Color32(0x14,0x14,0x20,0xFF));
+            C2D_DrawRectSolid(0, 26.f, 0.25f, 400.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
+            uiDrawTextEllipsis(textBuf, "music3ds", 8.f, 6.f, 120.f, 0.44f, acc.abgr(), 0.3f);
+
+            // Nombre de la playlist seleccionada en el header
             if (!catalog.empty()) {
                 const PlaylistEntry* pe = catalog.at(selIndex);
                 if (pe) {
                     const char* selName = pe->isFavorites ? "Favoritos" : pe->folder.c_str();
-                    char info[128]; snprintf(info,sizeof(info),"%s  (%d)",selName,pe->trackCount);
-                    C2D_Text tx2; C2D_TextBufClear(textBuf);
-                    C2D_TextParse(&tx2,textBuf,info); C2D_TextOptimize(&tx2);
-                    u32 infoCol = pe->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF) : txt.abgr();
-                    C2D_DrawText(&tx2,C2D_WithColor,SEL_X0,216,0.5f,0.52f,0.52f,infoCol);
+                    char hdrInfo[80]; snprintf(hdrInfo, sizeof(hdrInfo), "%s  (%d)", selName, pe->trackCount);
+                    u32 hdrCol = pe->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF) : txt.abgr();
+                    uiDrawTextEllipsis(textBuf, hdrInfo, 130.f, 6.f, 240.f, 0.44f, hdrCol, 0.3f);
                 }
             }
-            C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
-            {
-                C2D_Text tx2; C2D_TextBufClear(textBuf);
-                C2D_TextParse(&tx2, textBuf, "Elige una playlist\nD-pad o toca un icono\nA=abrir   START=salir\nSELECT=configurar tema");
-                C2D_TextOptimize(&tx2);
-                C2D_DrawText(&tx2, C2D_WithColor, 20, 60, 0.5f, 0.50f,0.50f, txt.abgr());
+
+            // Indicadores de scroll (flechas a la derecha del header)
+            if (selScrollRow > 0) {
+                // Triangulo arriba
+                C2D_DrawTriangle(390.f, 4.f,  acc.abgr(),
+                                 396.f, 14.f, acc.abgr(),
+                                 384.f, 14.f, acc.abgr(), 0.4f);
             }
+            if (selScrollRow + SEL_VISIBLE_ROWS < totalRows) {
+                // Triangulo abajo
+                C2D_DrawTriangle(384.f, 13.f, acc.abgr(),
+                                 396.f, 13.f, acc.abgr(),
+                                 390.f, 22.f, acc.abgr(), 0.4f);
+            }
+
+            // Grid de iconos (solo filas visibles)
+            if (catalog.empty() || (catalog.size() == 1 && catalog.at(0)->isFavorites && favDB.count() == 0)) {
+                uiDrawTextEllipsis(textBuf, "No hay playlists en sdmc:/music3ds/playlists/",
+                                   20.f, 108.f, 360.f, 0.46f, dim.abgr(), 0.5f);
+            }
+            for (int i = 0; i < total; ++i) {
+                int col = i % SEL_COLS;
+                int row = i / SEL_COLS;
+                if (row < selScrollRow || row >= selScrollRow + SEL_VISIBLE_ROWS) continue;
+                int visRow = row - selScrollRow;
+                float cx = SEL_X0 + col * SEL_CELL;
+                float cy = SEL_Y0 + visRow * SEL_CELL;
+                bool sel = (i == selIndex);
+                const PlaylistEntry* pe = catalog.at(i);
+                if (!pe) continue;
+                if (sel)
+                    drawRoundRectBorder(cx-5.f, cy-5.f, 0.3f, SEL_ICON+10.f, SEL_ICON+10.f,
+                                        6.f, C2D_Color32(0x20,0x20,0x32,0xFF), acc.abgr(), 2.f);
+                // Icono de favoritos: corazon en lugar de imagen
+                if (pe->isFavorites) {
+                    u32 hcol = sel ? acc.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF);
+                    float hx = cx + SEL_ICON*0.5f - 18.f;
+                    float hy = cy + SEL_ICON*0.5f - 18.f;
+                    drawRoundRect(hx,      hy,      0.5f, 17.f, 14.f, 7.f, hcol);
+                    drawRoundRect(hx+16.f, hy,      0.5f, 17.f, 14.f, 7.f, hcol);
+                    C2D_DrawTriangle(hx-2.f,  hy+9.f,  hcol,
+                                     hx+35.f, hy+9.f,  hcol,
+                                     hx+16.5f,hy+26.f, hcol, 0.5f);
+                    drawRoundRect(cx, cy, 0.45f, SEL_ICON, SEL_ICON, 6.f,
+                                  C2D_Color32(0x30,0x18,0x22,0xFF));
+                    drawRoundRect(hx,      hy,      0.5f, 17.f, 14.f, 7.f, hcol);
+                    drawRoundRect(hx+16.f, hy,      0.5f, 17.f, 14.f, 7.f, hcol);
+                    C2D_DrawTriangle(hx-2.f,  hy+9.f,  hcol,
+                                     hx+35.f, hy+9.f,  hcol,
+                                     hx+16.5f,hy+26.f, hcol, 0.5f);
+                } else {
+                    const LoadedImage& iconImg = pe->hasIcon() ? pe->icon : defaultPlaylistImg;
+                    uiDrawGridTile(iconImg, cx, cy, 0.5f, SEL_ICON, 6.f, 0xFF30303E, 3.f, 3.f);
+                }
+            }
+
+            // ================================================================
+            // RENDER PANTALLA INFERIOR (320x240) — panel de control
+            // ================================================================
+            C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
+
+            if (selBotView == 0) {
+                // ---- Vista principal: 3 botones ----
+                // Hint superior
+                uiDrawTextEllipsis(textBuf, "Selecciona una playlist en la pantalla superior",
+                                   10.f, 8.f, 300.f, 0.38f, dim.abgr(), 0.3f);
+
+                static const float kBtnY[3] = {28.f, 94.f, 160.f};
+                static const float kBtnH    = 56.f;
+                static const char* kBtnL[3] = {
+                    "Ajustes de tema",
+                    "Atajos de teclado",
+                    "Acerca de"
+                };
+                static const char* kBtnSub[3] = {
+                    "Personaliza colores y estilos",
+                    "Ver todos los controles",
+                    "Informacion de la app"
+                };
+                for (int i = 0; i < 3; ++i) {
+                    bool isPress = (kHeld & KEY_TOUCH) && ts.px >= 10 && ts.px < 310 &&
+                                   ts.py >= (int)kBtnY[i] && ts.py < (int)(kBtnY[i]+kBtnH);
+                    u32 fill   = isPress ? C2D_Color32(0x25,0x38,0x37,0xFF)
+                                         : C2D_Color32(0x18,0x18,0x28,0xFF);
+                    u32 border = isPress ? acc.abgr() : C2D_Color32(0x35,0x35,0x50,0xFF);
+                    drawRoundRectBorder(10.f, kBtnY[i], 0.4f, 300.f, kBtnH, 8.f, fill, border, 1.5f);
+                    // Indicador de color a la izquierda
+                    drawRoundRect(14.f, kBtnY[i]+10.f, 0.5f, 4.f, kBtnH-20.f, 2.f, acc.abgr());
+                    uiDrawTextEllipsis(textBuf, kBtnL[i],   24.f, kBtnY[i]+10.f, 280.f, 0.48f, txt.abgr(), 0.5f);
+                    uiDrawTextEllipsis(textBuf, kBtnSub[i], 24.f, kBtnY[i]+32.f, 280.f, 0.38f, dim.abgr(), 0.5f);
+                }
+                // Hint inferior
+                uiDrawTextEllipsis(textBuf, "D-pad + A para navegar el grid   START=salir",
+                                   10.f, 222.f, 300.f, 0.36f, dim.abgr(), 0.3f);
+
+            } else if (selBotView == 1) {
+                // ---- Vista atajos ----
+                C2D_DrawRectSolid(0, 0, 0.2f, 320.f, 20.f, C2D_Color32(0x14,0x14,0x20,0xFF));
+                uiDrawTextEllipsis(textBuf, "Atajos de teclado", 8.f, 3.f, 240.f, 0.44f, acc.abgr(), 0.3f);
+                uiDrawTextEllipsis(textBuf, "B=volver", 248.f, 3.f, 68.f, 0.38f, dim.abgr(), 0.3f);
+                C2D_DrawRectSolid(0, 20.f, 0.25f, 320.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
+
+                struct { const char* combo; const char* accion; } atajos[] = {
+                    { "L / R",     "Anterior / Siguiente"      },
+                    { "A",         "Play / Pausar"             },
+                    { "X",         "Menu de cancion"           },
+                    { "B",         "Volver al selector"        },
+                    { "D-pad </>", "Foco playlists/canciones"  },
+                    { "D-pad ^/v", "Navegar lista"             },
+                    { "Y + <",     "Shuffle on/off"            },
+                    { "Y + >",     "Repeat Off/All/One"        },
+                    { "Y + v",     "Mostrar/ocultar playlists" },
+                    { "Y + ^",     "Like / Unlike cancion"     },
+                    { "-- Selector --", ""                     },
+                    { "D-pad",     "Navegar grid"              },
+                    { "A",         "Abrir playlist"            },
+                    { "SELECT",    "Ajustes de tema"           },
+                    { "START",     "Salir de la app"           },
+                };
+                int nAtalos = (int)(sizeof(atajos)/sizeof(atajos[0]));
+                for (int i = 0; i < nAtalos; ++i) {
+                    float ly3 = 24.f + i * 14.f;
+                    if (ly3 > 218.f) break;
+                    bool isHeader = (atajos[i].accion[0] == '\0');
+                    if (isHeader) {
+                        C2D_DrawRectSolid(8.f, ly3+5.f, 0.4f, 304.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
+                        uiDrawTextEllipsis(textBuf, atajos[i].combo, 8.f, ly3, 304.f, 0.36f, acc.abgr(), 0.4f);
+                    } else {
+                        uiDrawTextEllipsis(textBuf, atajos[i].combo,  8.f,  ly3, 90.f,  0.37f, acc.abgr(),  0.4f);
+                        uiDrawTextEllipsis(textBuf, atajos[i].accion, 104.f, ly3, 210.f, 0.37f, txt.abgr(), 0.4f);
+                    }
+                }
+                drawRoundRectBorder(10.f, 222.f, 0.4f, 300.f, 14.f, 4.f,
+                    C2D_Color32(0x18,0x18,0x28,0xFF), C2D_Color32(0x35,0x35,0x50,0xFF), 1.f);
+                uiDrawTextEllipsis(textBuf, "B  para volver", 120.f, 224.f, 120.f, 0.36f, dim.abgr(), 0.4f);
+
+            } else {
+                // ---- Vista acerca de ----
+                C2D_DrawRectSolid(0, 0, 0.2f, 320.f, 20.f, C2D_Color32(0x14,0x14,0x20,0xFF));
+                uiDrawTextEllipsis(textBuf, "Acerca de", 8.f, 3.f, 240.f, 0.44f, acc.abgr(), 0.3f);
+                uiDrawTextEllipsis(textBuf, "B=volver",  248.f, 3.f, 68.f, 0.38f, dim.abgr(), 0.3f);
+                C2D_DrawRectSolid(0, 20.f, 0.25f, 320.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
+
+                struct { const char* label; const char* valor; } info[] = {
+                    { "App",       "music3ds"                          },
+                    { "Version",   "1.0"                               },
+                    { "Plataforma","Nintendo 3DS (citro2d/devkitARM)"  },
+                    { "",          ""                                   },
+                    { "Formatos",  "MP3  OGG  OPUS  FLAC  WAV"        },
+                    { "Playlists", "sdmc:/music3ds/playlists/"         },
+                    { "Temas",     "sdmc:/music3ds/themes/"            },
+                    { "Favoritos", "sdmc:/music3ds/favorites.txt"      },
+                    { "",          ""                                   },
+                    { "Controles", "D-pad  A  B  X  L  R  Y  START"   },
+                    { "Pantalla",  "Superior=playlists Inf=control"    },
+                };
+                int nInfo = (int)(sizeof(info)/sizeof(info[0]));
+                for (int i = 0; i < nInfo; ++i) {
+                    float ly3 = 26.f + i * 18.f;
+                    if (ly3 > 210.f) break;
+                    if (info[i].label[0] == '\0') continue;
+                    uiDrawTextEllipsis(textBuf, info[i].label, 10.f,  ly3, 80.f,  0.38f, dim.abgr(), 0.4f);
+                    uiDrawTextEllipsis(textBuf, info[i].valor, 100.f, ly3, 215.f, 0.38f, txt.abgr(), 0.4f);
+                }
+                drawRoundRectBorder(10.f, 222.f, 0.4f, 300.f, 14.f, 4.f,
+                    C2D_Color32(0x18,0x18,0x28,0xFF), C2D_Color32(0x35,0x35,0x50,0xFF), 1.f);
+                uiDrawTextEllipsis(textBuf, "B  para volver", 120.f, 224.f, 120.f, 0.36f, dim.abgr(), 0.4f);
+            }
+
             C3D_FrameEnd(0);
             continue;
+            selContinue:;
         }
 
         // == REPRODUCTOR ==

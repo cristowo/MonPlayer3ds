@@ -20,6 +20,11 @@ public:
     // Escanea la carpeta de la playlist. Llena tracks y detecta icon.png.
     bool load(const std::string& folderName);
 
+    // Carga desde una lista explícita de rutas completas (para Favoritos).
+    // Ignora silenciosamente rutas que no existan en disco.
+    bool loadFromPaths(const std::string& displayName,
+                       const std::vector<std::string>& paths);
+
     const std::string& name() const { return name_; }
     const std::string& iconPath() const { return iconPath_; } // "" si no hay
     bool hasIcon() const { return !iconPath_.empty(); }

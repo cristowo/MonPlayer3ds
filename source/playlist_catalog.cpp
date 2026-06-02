@@ -32,6 +32,26 @@ void PlaylistCatalog::clear() {
     entries_.clear();
 }
 
+void PlaylistCatalog::refreshCounts() {
+    const std::string base = "sdmc:/music3ds/playlists";
+    for (auto& e : entries_) {
+        if (e.isFavorites) continue;  // gestionado externamente por FavoritesDB
+        e.trackCount = countAudio(base + "/" + e.folder);
+    }
+    // Eliminar entradas normales que ya no tienen canciones; nunca la de favoritos
+    entries_.erase(
+        std::remove_if(entries_.begin(), entries_.end(),
+                       [](const PlaylistEntry& e){
+                           return !e.isFavorites && e.trackCount == 0;
+                       }),
+        entries_.end());
+}
+
+void PlaylistCatalog::setFavoritesCount(int n) {
+    if (!entries_.empty() && entries_[0].isFavorites)
+        entries_[0].trackCount = n;
+}
+
 bool PlaylistCatalog::scan() {
     clear();
     const std::string base = "sdmc:/music3ds/playlists";
@@ -69,5 +89,13 @@ bool PlaylistCatalog::scan() {
               [](const PlaylistEntry& a, const PlaylistEntry& b){
                   return a.folder < b.folder;
               });
+
+    // Inyectar la entrada especial de Favoritos siempre al inicio.
+    // trackCount se actualiza externamente con setFavoritesCount().
+    PlaylistEntry fav;
+    fav.isFavorites = true;
+    fav.trackCount  = 0;
+    entries_.insert(entries_.begin(), std::move(fav));
+
     return true;
 }

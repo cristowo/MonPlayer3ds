@@ -37,7 +37,8 @@ void uiDrawTextLine(C2D_TextBuf buf, const std::string& text,
 }
 
 void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
-                        float x, float y, float maxWidth, float scale, u32 color) {
+                        float x, float y, float maxWidth, float scale, u32 color,
+                        float z) {
     if (text.empty() || maxWidth <= 1.0f) return;
 
     C2D_Text probe;
@@ -46,7 +47,7 @@ void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
     float w = 0.0f, h = 0.0f;
     C2D_TextGetDimensions(&probe, scale, scale, &w, &h);
     if (w <= maxWidth + 1.0f) {
-        uiDrawTextLine(buf, text, x, y, 0.5f, scale, color);
+        uiDrawTextLine(buf, text, x, y, z, scale, color);
         return;
     }
 
@@ -66,7 +67,7 @@ void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
     if (lo > 0)
         ell = text.substr(0, lo) + "...";
 
-    uiDrawTextLine(buf, ell, x, y, 0.5f, scale, color);
+    uiDrawTextLine(buf, ell, x, y, z, scale, color);
 }
 
 void uiPlaylistPanelLayout(float anim, float& widthT, float& iconT) {

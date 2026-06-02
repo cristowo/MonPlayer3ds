@@ -9,9 +9,10 @@
 // cuadricula del selector.
 
 struct PlaylistEntry {
-    std::string folder;       // nombre de la carpeta
-    int trackCount = 0;       // cuantos MP3/audio contiene
-    LoadedImage icon;         // icon.png cargado (icon.ok == false si no hay)
+    std::string folder;           // nombre de la carpeta (vacio para favoritos)
+    int trackCount = 0;           // cuantos MP3/audio contiene
+    LoadedImage icon;             // icon.png cargado (icon.ok == false si no hay)
+    bool isFavorites = false;     // true solo para la entrada especial de favoritos
     bool hasIcon() const { return icon.ok; }
 };
 
@@ -31,7 +32,9 @@ public:
         return i < entries_.size() ? &entries_[i] : nullptr;
     }
 
-    void clear();   // libera todas las texturas de iconos
+    void clear();          // libera todas las texturas de iconos
+    void refreshCounts();  // recuenta archivos sin recargar iconos; elimina entradas vacias
+    void setFavoritesCount(int n);  // actualiza el trackCount de la entrada de favoritos
 
 private:
     std::vector<PlaylistEntry> entries_;

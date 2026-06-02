@@ -5,6 +5,7 @@
 #include <random>
 #include <chrono>
 #include <cstring>
+#include <sys/stat.h>
 
 static bool hasAudioExt(const std::string& f) {
     auto ends = [&](const char* e){
@@ -57,6 +58,44 @@ bool Playlist::load(const std::string& folderName) {
     // Ordenar por artista y luego titulo para una lista mas natural.
     std::sort(tracks_.begin(), tracks_.end(),
               [](const Track&a, const Track&b){
+                  if (a.artist != b.artist) return a.artist < b.artist;
+                  return a.title < b.title;
+              });
+
+    rebuildOrder();
+    return !tracks_.empty();
+}
+
+bool Playlist::loadFromPaths(const std::string& displayName,
+                             const std::vector<std::string>& paths) {
+    name_ = displayName;
+    tracks_.clear();
+    iconPath_.clear();
+    pos_ = 0;
+
+    for (const auto& p : paths) {
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+
+        size_t sl = p.rfind('/');
+        std::string fn = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+
+        Track t;
+        t.path = p;
+        size_t dot = fn.find_last_of('.');
+        t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+
+        TrackMeta m = readTrackMeta(t.path, /*loadCover=*/false);
+        applyTrackMetaDefaults(m, t.filename);
+        t.title  = m.title;
+        t.artist = m.artist;
+        t.album  = m.album;
+
+        tracks_.push_back(std::move(t));
+    }
+
+    std::sort(tracks_.begin(), tracks_.end(),
+              [](const Track& a, const Track& b){
                   if (a.artist != b.artist) return a.artist < b.artist;
                   return a.title < b.title;
               });

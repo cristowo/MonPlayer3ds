@@ -25,8 +25,10 @@ void uiDrawTextLine(C2D_TextBuf buf, const std::string& text,
                     float x, float y, float z, float scale, u32 color);
 
 // Texto estatico truncado con "..." si no cabe en maxWidth (sin scroll).
+// z por defecto 0.5f; usar un valor mayor para dibujar encima de overlays.
 void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
-                        float x, float y, float maxWidth, float scale, u32 color);
+                        float x, float y, float maxWidth, float scale, u32 color,
+                        float z = 0.5f);
 
 // Animacion panel playlists: primero iconos, luego ancho de columna.
 void uiPlaylistPanelLayout(float anim, float& widthT, float& iconT);

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <atomic>
 #include <time.h>
+#include <sys/stat.h>
 #include "theme.h"
 #include "playlist.h"
 #include "audio.h"
@@ -13,6 +14,7 @@
 #include "metadata.h"
 #include "ui_common.h"
 #include "ui_theme_editor.h"
+#include "favorites.h"
 #include <mpg123.h>
 
 // -----------------------------------------------------------------------
@@ -100,6 +102,44 @@ struct DurationJob {
 static DurationJob g_durJob;
 
 // -----------------------------------------------------------------------
+// Utilidades de archivo
+// -----------------------------------------------------------------------
+static long fileSizeOf(const std::string& p) {
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+// Copia src -> dst. Devuelve true SOLO si el destino queda escrito en la SD
+// con exactamente el mismo numero de bytes que la fuente. Esto evita que un
+// fallo silencioso de escritura (o una truncacion) se tome por exito — algo
+// critico al MOVER, porque la fuente solo se borra si esto devuelve true.
+static bool copyFile(const std::string& src, const std::string& dst) {
+    if (src == dst) return false;   // abrir el mismo archivo en "wb" lo truncaria a 0
+    FILE* fi = fopen(src.c_str(), "rb");
+    if (!fi) return false;
+    FILE* fo = fopen(dst.c_str(), "wb");
+    if (!fo) { fclose(fi); return false; }
+    char buf[8192];
+    size_t n; bool ok = true;
+    unsigned long long written = 0;
+    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
+        written += n;
+    }
+    if (fflush(fo) != 0) ok = false;   // fuerza el volcado del buffer a la SD
+    fclose(fi);
+    if (fclose(fo) != 0) ok = false;   // fclose tambien puede fallar al escribir
+    if (ok) {
+        // Relee el tamano real en disco: confirma que la copia se persistio.
+        long ds = fileSizeOf(dst);
+        if (ds < 0 || (unsigned long long)ds != written) ok = false;
+    }
+    if (!ok) remove(dst.c_str());
+    return ok;
+}
+
+// -----------------------------------------------------------------------
 // main
 // -----------------------------------------------------------------------
 int main() {
@@ -123,6 +163,10 @@ int main() {
 
     PlaylistCatalog catalog;
     catalog.scan();
+
+    FavoritesDB favDB;
+    favDB.load();
+    catalog.setFavoritesCount(favDB.count());
 
     Playlist pl;
     bool  haveMusic  = false;
@@ -171,7 +215,13 @@ int main() {
     auto openPlaylist = [&](size_t i){
         const PlaylistEntry* pe = catalog.at(i);
         if (!pe) return;
-        haveMusic    = pl.load(pe->folder);
+        if (pe->isFavorites) {
+            std::vector<std::string> paths;
+            favDB.buildPaths(paths);
+            haveMusic = pl.loadFromPaths("Favoritos", paths);
+        } else {
+            haveMusic = pl.load(pe->folder);
+        }
         activePlIdx  = (int)i;
         songScrollF  = 0.f;
         songScrollV  = 0.f;
@@ -441,6 +491,8 @@ int main() {
     // Columna derecha: siempre termina en x=319
     const float SONG_SB_W   = 5.f;
     const float SONG_SB_X   = 314.f;  // fijo en el borde derecho
+    const float SONG_X_W    = 14.f;   // ancho del boton X por cancion
+    const float SONG_X_X    = SONG_SB_X - SONG_X_W - 1.f; // 299
 
     // Selector (pantalla superior, sin cambios)
     const int   SEL_COLS = 3;
@@ -457,6 +509,37 @@ int main() {
     // Barra de progreso interactiva (pantalla inferior)
     bool  draggingBar = false;
     float dragFrac    = 0.f;
+
+    // Modal de opciones de cancion
+    enum class SongMenuState { None, Main, PlPicker, Loading };
+    SongMenuState songMenuState  = SongMenuState::None;
+    int  songMenuTrackIdx = -1;
+    bool songMenuIsMove   = false;
+    float songMenuPlScroll = 0.f;
+    int  tzModalBtn  = -1;
+    bool tzTapXBtn   = false;
+
+    // Operacion de archivo pendiente (se ejecuta tras C3D_FrameEnd con pantalla de carga)
+    bool pendingIsDelete = false;
+    int  pendingPlIdx    = -1;
+
+    // Aviso transitorio (toast) tras una operacion de archivo. Se mide en
+    // frames y se decrementa una vez por iteracion del bucle principal.
+    std::string toastMsg;
+    int  toastTimer = 0;   // > 0 mientras el aviso es visible
+    bool toastError = false;
+    auto setToast = [&](const std::string& m, bool err){
+        toastMsg = m; toastError = err; toastTimer = 180;   // ~3 s a 60 fps
+    };
+
+    // Cursor de navegacion con D-pad en el reproductor
+    int playerFocus = 1;   // 0 = columna playlists, 1 = columna canciones
+    int songCursor  = 0;   // indice en el orden de reproduccion
+    int plCursor    = 0;   // indice en el catalogo
+
+    // Cursor de navegacion dentro del modal
+    int songMenuCursor  = 0;  // opcion activa en el modal principal (0-3)
+    int plPickerCursor  = 0;  // fila activa en el selector de playlists
 
     // Bateria y hora (actualizacion periodica)
     u8  battLevel        = 0;   // nivel 0-5 via PTMU
@@ -515,18 +598,226 @@ int main() {
     Screen screen = Screen::Selector;
 
     // -----------------------------------------------------------------------
+    // -----------------------------------------------------------------------
+    // Lambdas del modal
+    // -----------------------------------------------------------------------
+    // Solo fija el estado; la operacion real ocurre en doFileOp tras el frame.
+    auto execModalMain = [&](int opt) {
+        if (opt == 0) {
+            // ---- Like / Unlike ----
+            const Track* mt = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            if (mt) {
+                std::string key = FavoritesDB::pathToKey(mt->path);
+                bool nowLiked = favDB.toggle(key);
+                catalog.setFavoritesCount(favDB.count());
+                // Si estamos viendo favoritos, recargamos la lista
+                if (activePlIdx >= 0) {
+                    const PlaylistEntry* ape = catalog.at((size_t)activePlIdx);
+                    if (ape && ape->isFavorites) {
+                        std::vector<std::string> paths;
+                        favDB.buildPaths(paths);
+                        haveMusic = pl.loadFromPaths("Favoritos", paths);
+                        startDurationScan();
+                        int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                        if (songScrollF > (float)mx) { songScrollF=(float)mx; songScrollV=0.f; }
+                        if (songCursor >= (int)pl.size()) songCursor = (int)pl.size()-1;
+                    }
+                }
+                setToast(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
+            }
+            songMenuState = SongMenuState::None;
+        } else if (opt == 1) {
+            // ---- Copiar ----
+            songMenuIsMove   = false;
+            pendingIsDelete  = false;
+            songMenuState    = SongMenuState::PlPicker;
+            // El picker muestra playlists reales (indice 1+), cursor empieza en 1
+            plPickerCursor   = (activePlIdx >= 1) ? activePlIdx : 1;
+            int pickTotal    = (int)catalog.size() - 1;  // excluye favoritos (idx 0)
+            int mx           = pickTotal - 8; if (mx < 0) mx = 0;
+            songMenuPlScroll = clampf((float)(plPickerCursor - 1 - 3), 0.f, (float)mx);
+        } else if (opt == 2) {
+            // ---- Mover ----
+            songMenuIsMove   = true;
+            pendingIsDelete  = false;
+            songMenuState    = SongMenuState::PlPicker;
+            plPickerCursor   = (activePlIdx >= 1) ? activePlIdx : 1;
+            int pickTotal    = (int)catalog.size() - 1;
+            int mx           = pickTotal - 8; if (mx < 0) mx = 0;
+            songMenuPlScroll = clampf((float)(plPickerCursor - 1 - 3), 0.f, (float)mx);
+        } else if (opt == 3) {
+            // ---- Eliminar ----
+            pendingIsDelete = true;
+            pendingPlIdx    = -1;
+            songMenuState   = SongMenuState::Loading;
+        } else {
+            songMenuState = SongMenuState::None;  // Cancelar
+        }
+    };
+
+    // Fija la operacion copy/move y entra en Loading.
+    // plIdx es un indice del catalogo (siempre >= 1, los favoritos en idx 0 se excluyen).
+    auto execModalPick = [&](int plIdx) {
+        const PlaylistEntry* pe = catalog.at((size_t)plIdx);
+        if (!pe || pe->isFavorites) return;  // no se puede copiar/mover a favoritos
+        pendingIsDelete = false;
+        pendingPlIdx    = plIdx;
+        songMenuState   = SongMenuState::Loading;
+    };
+
+    // Ejecuta la operacion pendiente (llamado DESPUES de C3D_FrameEnd).
+    auto doFileOp = [&]() {
+        // Determina si la vista activa es la playlist de favoritos
+        bool activeIsFav = (activePlIdx >= 0 && activePlIdx < (int)catalog.size() &&
+                            catalog.at((size_t)activePlIdx) &&
+                            catalog.at((size_t)activePlIdx)->isFavorites);
+
+        // Guarda el nombre de la carpeta activa para restaurar el indice
+        // despues de que refreshCounts() pueda reordenar/eliminar entradas.
+        std::string activeFolder;
+        if (!activeIsFav && activePlIdx >= 0 && activePlIdx < (int)catalog.size())
+            if (const PlaylistEntry* ae = catalog.at((size_t)activePlIdx))
+                activeFolder = ae->folder;
+
+        // Helper: recarga pl segun si estamos en favoritos o en playlist normal
+        auto reloadActivePl = [&]() {
+            if (activeIsFav) {
+                std::vector<std::string> paths;
+                favDB.buildPaths(paths);
+                haveMusic = pl.loadFromPaths("Favoritos", paths);
+            } else {
+                haveMusic = pl.load(activeFolder);
+            }
+        };
+
+        if (pendingIsDelete) {
+            // ---- Eliminar ----
+            const Track* t = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            if (t) {
+                bool wasCur = ((int)pl.currentOrderIndex() == songMenuTrackIdx);
+                std::string delKey = FavoritesDB::pathToKey(t->path);
+                if (wasCur && audioOk) audio.stop();
+                remove(t->path.c_str());
+                // Si estaba en favoritos, quitar la referencia
+                if (favDB.isLiked(delKey)) {
+                    favDB.toggle(delKey);
+                    catalog.setFavoritesCount(favDB.count());
+                }
+                reloadActivePl();
+                startDurationScan();
+                int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                if (songScrollF > (float)mx) { songScrollF = (float)mx; songScrollV = 0.f; }
+                if (songCursor >= (int)pl.size()) songCursor = (int)pl.size() - 1;
+                if (wasCur && haveMusic && audioOk && pl.current())
+                    audio.play(pl.current()->path);
+                refreshCover();
+                setToast("Cancion eliminada", false);
+            }
+        } else {
+            // ---- Copiar / Mover ----
+            const Track* t = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            if (t && pendingPlIdx >= 0 && pendingPlIdx < (int)catalog.size()) {
+                const PlaylistEntry* dest = catalog.at((size_t)pendingPlIdx);
+                if (dest) {
+                    std::string destFolder = dest->folder;
+                    size_t sl = t->path.rfind('/');
+                    std::string fname = (sl != std::string::npos)
+                                        ? t->path.substr(sl + 1) : t->path;
+                    std::string srcPath = t->path;
+                    std::string destDir = "sdmc:/music3ds/playlists/" + destFolder;
+                    std::string dstPath = destDir + "/" + fname;
+
+                    bool wasCur     = ((int)pl.currentOrderIndex() == songMenuTrackIdx);
+                    bool wasPlaying = audioOk && !audio.isPaused() && audio.hasTrack();
+
+                    // Guard: destino == origen. Copiar sobre si mismo truncaria el
+                    // archivo a 0 bytes (fopen "wb") y, al mover, lo destruiria.
+                    if (dstPath == srcPath || destFolder == activeFolder) {
+                        setToast("Destino igual al origen", true);
+                    } else if (fileSizeOf(dstPath) >= 0) {
+                        // Ya existe una cancion con ese nombre en el destino.
+                        setToast("Ya existe en " + destFolder, true);
+                    } else {
+                        // Parar audio solo si la cancion en operacion es la que suena
+                        if (wasCur && audioOk) audio.stop();
+
+                        mkdir(destDir.c_str(), 0777);   // defensivo: asegura la carpeta
+                        bool ok = copyFile(srcPath, dstPath);
+
+                        if (ok) {
+                            if (songMenuIsMove) {
+                                // Mover: actualizar clave de favoritos si aplica
+                                std::string oldKey = FavoritesDB::pathToKey(srcPath);
+                                std::string newKey = FavoritesDB::pathToKey(dstPath);
+                                favDB.updateKey(oldKey, newKey);
+                                catalog.setFavoritesCount(favDB.count());
+                                // Eliminar fuente y recargar playlist activa
+                                remove(srcPath.c_str());
+                                reloadActivePl();
+                                startDurationScan();
+                                int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                                if (songScrollF > (float)mx) { songScrollF=(float)mx; songScrollV=0.f; }
+                                if (songCursor >= (int)pl.size()) songCursor = (int)pl.size()-1;
+                                if (wasCur && haveMusic && audioOk && pl.current())
+                                    audio.play(pl.current()->path);
+                                setToast("Movido a " + destFolder, false);
+                            } else {
+                                // Copiar: restaurar reproduccion (la paramos antes)
+                                if (wasCur && wasPlaying && audioOk && pl.current())
+                                    audio.play(pl.current()->path);
+                                setToast("Copiado a " + destFolder, false);
+                            }
+                            refreshCover();
+                        } else {
+                            // Copia fallida: restaurar audio si lo paramos
+                            setToast("Error: no se pudo copiar", true);
+                            if (wasCur && wasPlaying && audioOk && pl.current())
+                                audio.play(pl.current()->path);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Actualizar conteo de canciones en el catalogo (sin recargar iconos)
+        catalog.refreshCounts();
+        catalog.setFavoritesCount(favDB.count());
+
+        // Restaurar activePlIdx por nombre de carpeta (refreshCounts puede haber
+        // eliminado entradas con 0 canciones, cambiando los indices).
+        // La entrada de favoritos (idx 0) siempre se conserva.
+        if (activeIsFav) {
+            activePlIdx = 0;
+        } else {
+            activePlIdx = -1;
+            for (int i = 0; i < (int)catalog.size(); ++i) {
+                if (const PlaylistEntry* e = catalog.at((size_t)i)) {
+                    if (!e->isFavorites && e->folder == activeFolder) {
+                        activePlIdx = i; break;
+                    }
+                }
+            }
+        }
+        if (plCursor >= (int)catalog.size()) plCursor = (int)catalog.size() - 1;
+        if (plCursor < 0) plCursor = 0;
+
+        songMenuState = SongMenuState::None;
+    };
+
+    // -----------------------------------------------------------------------
     // BUCLE PRINCIPAL
     // -----------------------------------------------------------------------
     while (aptMainLoop()) {
         hidScanInput();
         u32 kDown = hidKeysDown();
+        u32 kHeld = hidKeysHeld();
         // START sale de la app solo fuera del editor de tema
         if ((kDown & KEY_START) && screen != Screen::ThemeEditor) break;
 
         // L/R cambian de pista incluso con la tapa cerrada
         if (screen == Screen::Player && haveMusic) {
-            if (kDown & KEY_R) { const Track* t=pl.next(); if(t&&audioOk) audio.play(t->path); }
-            if (kDown & KEY_L) { const Track* t=pl.prev(); if(t&&audioOk) audio.play(t->path); }
+            if (kDown & KEY_R) { const Track* t=pl.next(); if(t&&audioOk) audio.play(t->path); songCursor=(int)pl.currentOrderIndex(); }
+            if (kDown & KEY_L) { const Track* t=pl.prev(); if(t&&audioOk) audio.play(t->path); songCursor=(int)pl.currentOrderIndex(); }
         }
 
         u8 shellState = 1;
@@ -610,7 +901,9 @@ int main() {
             Color acc = theme.getColor("color.accent",   Color(82,196,162));
             Color txt = theme.getColor("color.text",     Color(238,238,238));
             Color dim = theme.getColor("color.text_dim", Color(130,130,145));
-            if (catalog.empty()) {
+            // Hay playlists reales si hay mas de 1 entrada (la 0 es siempre favoritos)
+            bool hasRealPlaylists = (catalog.size() > 1);
+            if (!hasRealPlaylists && favDB.count() == 0) {
                 C2D_Text tx; C2D_TextBufClear(textBuf);
                 C2D_TextParse(&tx, textBuf, "No hay playlists en sdmc:/music3ds/playlists/");
                 C2D_TextOptimize(&tx);
@@ -631,10 +924,12 @@ int main() {
             if (!catalog.empty()) {
                 const PlaylistEntry* pe = catalog.at(selIndex);
                 if (pe) {
-                    char info[128]; snprintf(info,sizeof(info),"%s  (%d)",pe->folder.c_str(),pe->trackCount);
+                    const char* selName = pe->isFavorites ? "Favoritos" : pe->folder.c_str();
+                    char info[128]; snprintf(info,sizeof(info),"%s  (%d)",selName,pe->trackCount);
                     C2D_Text tx2; C2D_TextBufClear(textBuf);
                     C2D_TextParse(&tx2,textBuf,info); C2D_TextOptimize(&tx2);
-                    C2D_DrawText(&tx2,C2D_WithColor,SEL_X0,216,0.5f,0.52f,0.52f,txt.abgr());
+                    u32 infoCol = pe->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF) : txt.abgr();
+                    C2D_DrawText(&tx2,C2D_WithColor,SEL_X0,216,0.5f,0.52f,0.52f,infoCol);
                 }
             }
             C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
@@ -651,15 +946,120 @@ int main() {
         // == REPRODUCTOR ==
 
         // -- Botones fisicos --
-        if (kDown & KEY_SELECT) { screen = Screen::Selector; continue; }
-        if (kDown & KEY_A)  { if (audioOk) audio.togglePause(); }
-        if (kDown & KEY_B)  { showPlCol = !showPlCol; }
-        if (kDown & KEY_X)  { shuffle = !shuffle; pl.setShuffle(shuffle); }
-        if (kDown & KEY_Y)  {
-            auto r = pl.repeat();
-            r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
-                (r==Playlist::Repeat::All) ? Playlist::Repeat::One : Playlist::Repeat::Off;
-            pl.setRepeat(r);
+        if (kDown & KEY_B) {
+            if (songMenuState == SongMenuState::Loading) {
+                // no hacer nada — operacion en curso
+            } else if (songMenuState == SongMenuState::PlPicker) {
+                songMenuState = SongMenuState::Main;
+            } else if (songMenuState == SongMenuState::Main) {
+                songMenuState = SongMenuState::None;
+            } else {
+                screen = Screen::Selector; continue;
+            }
+        }
+
+        // Navegacion D-pad + A dentro del modal; kAConsumed evita que el mismo
+        // KEY_A active tambien la logica normal del reproductor en el mismo frame.
+        bool kAConsumed = (songMenuState == SongMenuState::Loading);
+        if (songMenuState == SongMenuState::Main) {
+            if (kDown & KEY_DUP)   { if (songMenuCursor > 0) songMenuCursor--; }
+            if (kDown & KEY_DDOWN) { if (songMenuCursor < 4) songMenuCursor++; }
+            if (kDown & KEY_A)     { execModalMain(songMenuCursor); kAConsumed = true; }
+        } else if (songMenuState == SongMenuState::PlPicker) {
+            // El picker muestra playlists reales; favoritos (idx 0) se excluye.
+            // plPickerCursor es un indice del catalogo, siempre >= 1.
+            int pickTotal = (int)catalog.size();  // total incluyendo favoritos
+            if (kDown & KEY_DUP) {
+                if (plPickerCursor > 1) plPickerCursor--;
+                float rel = (float)(plPickerCursor - 1);
+                if (rel < songMenuPlScroll) songMenuPlScroll = rel;
+            }
+            if (kDown & KEY_DDOWN) {
+                if (plPickerCursor < pickTotal - 1) plPickerCursor++;
+                float rel = (float)(plPickerCursor - 1);
+                if (rel >= songMenuPlScroll + 8.f)
+                    songMenuPlScroll = rel - 7.f;
+            }
+            if (kDown & KEY_A) { execModalPick(plPickerCursor); kAConsumed = true; }
+        }
+
+        // Cursor: asegura que este dentro de rango
+        { int sz=(int)pl.size();       if(sz==0)songCursor=0; else if(songCursor>=sz)songCursor=sz-1; }
+        { int ct=(int)catalog.size();  if(ct==0)plCursor=0;   else if(plCursor>=ct) plCursor=ct-1;   }
+
+        if (songMenuState == SongMenuState::None && !kAConsumed) {
+            // Y + D-pad: shuffle / repeat / toggle columna (sin cambios)
+            if ((kHeld & KEY_Y) && (kDown & KEY_DLEFT))  { shuffle = !shuffle; pl.setShuffle(shuffle); }
+            if ((kHeld & KEY_Y) && (kDown & KEY_DRIGHT)) {
+                auto r = pl.repeat();
+                r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
+                    (r==Playlist::Repeat::All) ? Playlist::Repeat::One : Playlist::Repeat::Off;
+                pl.setRepeat(r);
+            }
+            if ((kHeld & KEY_Y) && (kDown & KEY_DDOWN))  { showPlCol = !showPlCol; }
+            if ((kHeld & KEY_Y) && (kDown & KEY_DUP) && haveMusic) {
+                const Track* cur = pl.current();
+                if (cur) {
+                    std::string key = FavoritesDB::pathToKey(cur->path);
+                    bool nowLiked = favDB.toggle(key);
+                    catalog.setFavoritesCount(favDB.count());
+                    setToast(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
+                }
+            }
+
+            // D-pad sin Y: navegacion de cursor
+            if (!(kHeld & KEY_Y)) {
+                if (kDown & KEY_DLEFT)  { if (showPlCol) playerFocus = 0; }
+                if (kDown & KEY_DRIGHT) { playerFocus = 1; }
+
+                if (kDown & KEY_DUP) {
+                    if (playerFocus == 1) {
+                        if (songCursor > 0) songCursor--;
+                        // Scroll para mantener cursor visible
+                        if (songCursor < (int)songScrollF) songScrollF = (float)songCursor;
+                    } else {
+                        if (plCursor > 0) plCursor--;
+                        if (plCursor < (int)plScrollF) plScrollF = (float)plCursor;
+                    }
+                }
+                if (kDown & KEY_DDOWN) {
+                    if (playerFocus == 1) {
+                        if (songCursor < (int)pl.size()-1) songCursor++;
+                        if (songCursor >= (int)songScrollF + LIST_MAX_LINES)
+                            songScrollF = (float)(songCursor - LIST_MAX_LINES + 1);
+                    } else {
+                        if (plCursor < (int)catalog.size()-1) plCursor++;
+                        if (plCursor >= (int)plScrollF + LIST_MAX_LINES)
+                            plScrollF = (float)(plCursor - LIST_MAX_LINES + 1);
+                    }
+                }
+            }
+
+            // A: reproducir cancion del cursor o togglePause si ya es la actual
+            if (kDown & KEY_A) {
+                if (playerFocus == 1) {
+                    if (songCursor == (int)pl.currentOrderIndex()) {
+                        if (audioOk) audio.togglePause();
+                    } else if (songCursor >= 0 && songCursor < (int)pl.size()) {
+                        const Track* t = pl.jumpToOrder((size_t)songCursor);
+                        if (t && audioOk) { audio.play(t->path); refreshCover(); }
+                    }
+                } else {
+                    if (plCursor >= 0 && plCursor < (int)catalog.size()) {
+                        openPlaylist((size_t)plCursor); refreshCover();
+                        playerFocus = 1; songCursor = 0; songScrollF = 0.f;
+                    }
+                }
+            }
+
+            // X: abre modal para la cancion bajo el cursor
+            if (kDown & KEY_X) {
+                if (playerFocus == 1 && songCursor >= 0 && songCursor < (int)pl.size()) {
+                    songMenuTrackIdx = songCursor;
+                    songMenuState    = SongMenuState::Main;
+                    songMenuCursor   = 0;
+                }
+            }
         }
 
         // -- Actualizar animacion de columna de playlists --
@@ -696,7 +1096,6 @@ int main() {
         }
 
         // -- Touch: lectura con tolerancia a microcortes --
-        u32 kHeld = hidKeysHeld();
         touchPosition touch; hidTouchRead(&touch);
         bool touchRaw = (touch.px != 0 || touch.py != 0) && (kHeld & KEY_TOUCH);
         bool touchActive;
@@ -708,6 +1107,38 @@ int main() {
         // -- Gesto: inicio --
         if (touchJustPressed) {
             int tx=(int)touch.px, ty=(int)touch.py;
+            tzModalBtn=-1; tzTapXBtn=false;
+
+            // Si el modal esta abierto, interceptar el toque
+            if (songMenuState != SongMenuState::None) {
+                tzLastY = (float)ty;
+                if (songMenuState == SongMenuState::Loading) {
+                    // bloqueado durante operacion
+                } else if (songMenuState == SongMenuState::Main) {
+                    // 5 opciones: like, copiar, mover, eliminar, cancelar
+                    static const float kOptY[5] = {44.f, 72.f, 100.f, 128.f, 158.f};
+                    static const float kOptH[5] = {25.f, 25.f, 25.f,  25.f,  20.f};
+                    for (int i = 0; i < 5; ++i) {
+                        if (tx >= 25 && tx < 295 &&
+                            ty >= (int)kOptY[i] && ty < (int)(kOptY[i]+kOptH[i])) {
+                            tzModalBtn = i;
+                            songMenuCursor = i;
+                        }
+                    }
+                } else { // PlPicker
+                    if (tx >= 14 && tx < 300) {
+                        int row = (int)((ty - 32.f) / 22.f);
+                        if (ty >= 32 && row >= 0 && row < 8) {
+                            tzModalBtn = row + 10;
+                            // +1 para saltar la entrada de favoritos (idx 0 del catalogo)
+                            plPickerCursor = (int)songMenuPlScroll + row + 1;
+                        }
+                    }
+                    if (ty >= 212 && ty < 236 && tx >= 20 && tx < 300)
+                        tzModalBtn = 99;
+                }
+            } else {
+
             TZone z = getZone(tx, ty, plColW);
             tzActive=z; tzStartX=(float)tx; tzStartY=(float)ty;
             tzLastY=(float)ty; tzMoved=false; tzVelocity=0.f;
@@ -731,7 +1162,10 @@ int main() {
             } else if (z == TZone::SongList) {
                 songScrollV=0.f;
                 int row=(int)((ty - (int)LIST_Y0)/LIST_LINE_H);
-                if (row>=0 && row<LIST_MAX_LINES) tzTapRow=row;
+                if (row>=0 && row<LIST_MAX_LINES) {
+                    tzTapRow=row;
+                    if (tx >= (int)SONG_X_X) tzTapXBtn = true;
+                }
             } else if (z == TZone::PlSB) {
                 plScrollV=0.f;
                 int tot=(int)catalog.size();
@@ -751,10 +1185,20 @@ int main() {
                     songScrollF=t2*(float)(tot-LIST_MAX_LINES);
                 }
             }
+            } // cierre del else (modal cerrado)
         }
 
         // -- Gesto: mantenido --
-        if (touchActive && touchActivePrev && tzActive!=TZone::None) {
+        // Scroll en el PlPicker del modal
+        if (touchActive && touchActivePrev && songMenuState == SongMenuState::PlPicker && touchRaw) {
+            float dy2 = (float)touch.py - tzLastY;
+            tzLastY = (float)touch.py;
+            int mx2 = (int)catalog.size() - 8; if (mx2 < 0) mx2 = 0;
+            songMenuPlScroll = clampf(songMenuPlScroll - dy2 / 22.f, 0.f, (float)mx2);
+        }
+
+        if (touchActive && touchActivePrev && tzActive!=TZone::None &&
+            songMenuState == SongMenuState::None) {
             float dy = touchRaw ? (float)touch.py - tzLastY : 0.f;
             if (touchRaw) {
                 tzLastY = (float)touch.py;
@@ -798,13 +1242,25 @@ int main() {
 
         // -- Gesto: soltar --
         if (touchJustReleased) {
-            if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
+            // Acciones del modal
+            if (songMenuState != SongMenuState::None && tzModalBtn >= 0) {
+                if (songMenuState == SongMenuState::Main) {
+                    execModalMain(tzModalBtn);
+                } else { // PlPicker
+                    if (tzModalBtn == 99)
+                        songMenuState = SongMenuState::None;
+                    else if (tzModalBtn >= 10)
+                        // +1 para saltar favoritos (idx 0); el cursor ya lleva el +1
+                        execModalPick(plPickerCursor);
+                }
+                tzModalBtn = -1;
+            } else if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
                 auto playCur=[&](){ if(audioOk&&pl.current()) audio.play(pl.current()->path); };
                 switch(tzTapBtn) {
                     case 0: shuffle=!shuffle; pl.setShuffle(shuffle); break;         // SHF [X]
-                    case 1: if(haveMusic){pl.prev(); playCur(); refreshCover();} break; // << [L]
-                    case 2: if(audioOk) audio.togglePause(); break;                   // >/|| [A]
-                    case 3: if(haveMusic){pl.next(); playCur(); refreshCover();} break; // >> [R]
+                    case 1: if(haveMusic){pl.prev(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
+                    case 2: if(audioOk) audio.togglePause(); break;
+                    case 3: if(haveMusic){pl.next(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
                     case 4: {                                                          // RPT [Y]
                         auto r=pl.repeat();
                         r=(r==Playlist::Repeat::Off)?Playlist::Repeat::All:
@@ -824,15 +1280,24 @@ int main() {
                 if (!tzMoved && tzTapRow>=0) {
                     int idx=(int)plScrollF+tzTapRow;
                     if (idx>=0 && idx<(int)catalog.size()) {
+                        plCursor = idx; playerFocus = 0;
                         openPlaylist((size_t)idx); refreshCover();
+                        songCursor = 0; playerFocus = 1;
                     }
                 } else if (tzMoved) plScrollV=tzVelocity;
             } else if (tzActive==TZone::SongList) {
                 if (!tzMoved && tzTapRow>=0) {
                     int idx=(int)songScrollF+tzTapRow;
                     if (idx>=0 && idx<(int)pl.size()) {
-                        const Track* t=pl.jumpToOrder((size_t)idx);
-                        if (t&&audioOk) { audio.play(t->path); refreshCover(); }
+                        songCursor = idx; playerFocus = 1;
+                        if (tzTapXBtn) {
+                            songMenuTrackIdx = idx;
+                            songMenuState    = SongMenuState::Main;
+                            songMenuCursor   = 0;
+                        } else {
+                            const Track* t=pl.jumpToOrder((size_t)idx);
+                            if (t&&audioOk) { audio.play(t->path); refreshCover(); }
+                        }
                     }
                 } else if (tzMoved) songScrollV=tzVelocity;
             }
@@ -867,7 +1332,7 @@ int main() {
         if (audioOk && audio.finished()) {
             audio.clearFinished();
             const Track* t=pl.next();
-            if (t) { audio.play(t->path); refreshCover(); }
+            if (t) { audio.play(t->path); refreshCover(); songCursor=(int)pl.currentOrderIndex(); }
         }
         refreshCover();
         pollDurations();
@@ -1107,10 +1572,13 @@ int main() {
             if (haveMusic && activePlIdx >= 0) {
                 const PlaylistEntry* ape = catalog.at(activePlIdx);
                 if (ape) {
+                    const char* plName = ape->isFavorites ? "Favoritos" : ape->folder.c_str();
                     char hdrInfo[64];
-                    snprintf(hdrInfo, sizeof(hdrInfo), "%s  (%d)", ape->folder.c_str(), ape->trackCount);
+                    snprintf(hdrInfo, sizeof(hdrInfo), "%s  (%d)", plName, ape->trackCount);
                     uiDrawTextEllipsis(textBuf, hdrInfo, hdrTextX, 2.f,
-                                       hdrTextW, 0.38f, cText.abgr());
+                                       hdrTextW, 0.38f,
+                                       ape->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
+                                                        : cText.abgr());
                 }
             }
 
@@ -1153,7 +1621,8 @@ int main() {
                 if (idx >= plTotal) break;
                 const PlaylistEntry* pe = catalog.at(idx);
                 if (!pe) break;
-                bool isActive = (idx == activePlIdx);
+                bool isActive  = (idx == activePlIdx);
+                bool isCursor  = (idx == plCursor && playerFocus == 0);
                 float ly = LIST_Y0 + row * LIST_LINE_H;
 
                 // Fondo de fila activa
@@ -1161,11 +1630,29 @@ int main() {
                     drawRoundRect(1.f, ly+1.f, 0.3f,
                                   plColW - PL_SB_W - 3.f, LIST_LINE_H - 2.f,
                                   3.f, cRowHlPl);
+                // Borde de cursor de navegacion
+                if (isCursor)
+                    drawRoundRectBorder(1.f, ly+1.f, 0.35f,
+                                        plColW - PL_SB_W - 3.f, LIST_LINE_H - 2.f,
+                                        3.f, 0x00000000, cAccent.abgr(), 1.f);
 
                 const float iconSlot = 14.f * plIconT;
                 const float iconX = 2.f;
                 const float iconY = ly + (LIST_LINE_H - 14.f) * 0.5f;
-                if (plIconT > 0.05f) {
+
+                if (pe->isFavorites) {
+                    // Entrada especial: muestra un corazon en lugar de icono
+                    if (plIconT > 0.05f) {
+                        float hx = iconX + iconSlot * 0.5f - 3.f;
+                        float hy = iconY + 2.f;
+                        u32 heartCol = isActive ? cAccent.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF);
+                        drawRoundRect(hx,        hy,       0.5f, 5.f, 4.f, 2.f, heartCol);
+                        drawRoundRect(hx + 4.f,  hy,       0.5f, 5.f, 4.f, 2.f, heartCol);
+                        C2D_DrawTriangle(hx - 1.f, hy + 3.f, heartCol,
+                                         hx + 10.f, hy + 3.f, heartCol,
+                                         hx + 4.5f, hy + 8.f, heartCol, 0.5f);
+                    }
+                } else if (plIconT > 0.05f) {
                     const LoadedImage& iconImg = pe->hasIcon() ? pe->icon : defaultPlaylistImg;
                     if (iconImg.ok) {
                         float iconS = 14.f * plIconT;
@@ -1181,8 +1668,12 @@ int main() {
                 float nameX = iconX + iconSlot + (iconSlot > 0.5f ? 4.f : 0.f);
                 float nameW = plSBX - nameX - 4.f;
                 if (nameW < 8.f) nameW = 8.f;
-                uiDrawTextEllipsis(textBuf, pe->folder, nameX, ly + 3.f, nameW, 0.40f,
-                                   isActive ? cAccent.abgr() : cText.abgr());
+                const std::string& displayName = pe->isFavorites ? std::string("Favoritos")
+                                                                  : pe->folder;
+                u32 nameCol = pe->isFavorites
+                    ? (isActive ? cAccent.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF))
+                    : (isActive ? cAccent.abgr() : cText.abgr());
+                uiDrawTextEllipsis(textBuf, displayName, nameX, ly + 3.f, nameW, 0.40f, nameCol);
 
                 // Numero de canciones (solo si hay ancho suficiente)
                 if (plColW > 58.f) {
@@ -1212,25 +1703,41 @@ int main() {
                           songScrollF, songTotal, LIST_MAX_LINES,
                           cSepLine, cAccent.abgr());
 
-            // Ancho util: numero/icono | titulo | duracion | scrollbar
-            const float numX  = songX + 2.f;
-            const float durX  = SONG_SB_X - 42.f;
+            // Ancho util: numero/icono | titulo | duracion | X | scrollbar
+            const float numX   = songX + 2.f;
+            const float durX   = SONG_X_X - 2.f;
             const float titleX = numX + NUM_W + 5.f;
-            const float titleW = durX - titleX - 4.f;
+            const float titleW = durX - titleX - 36.f; // 36 ≈ ancho max de duracion
 
             for (int row = 0; row < LIST_MAX_LINES; ++row) {
                 int idx = songScroll + row;
                 if (idx >= songTotal) break;
                 const Track* t = pl.trackAtOrder((size_t)idx);
                 if (!t) break;
-                bool isCur = (idx == curSong);
+                bool isCur    = (idx == curSong);
+                bool isCursor = (idx == songCursor && playerFocus == 1);
                 float ly = LIST_Y0 + row * LIST_LINE_H;
 
-                // Fondo de fila activa
+                // Fondo de fila activa (cancion sonando)
                 if (isCur)
                     drawRoundRect(songX+1.f, ly+1.f, 0.3f,
-                                  SONG_SB_X - songX - 3.f, LIST_LINE_H-2.f,
+                                  SONG_X_X - songX - 2.f, LIST_LINE_H-2.f,
                                   3.f, cRowHlSong);
+                // Borde de cursor de navegacion
+                if (isCursor)
+                    drawRoundRectBorder(songX+1.f, ly+1.f, 0.35f,
+                                        SONG_X_X - songX - 2.f, LIST_LINE_H-2.f,
+                                        3.f, 0x00000000, cAccent.abgr(), 1.f);
+
+                // Indicador de like: barra vertical delgada en el borde izquierdo de la fila
+                {
+                    std::string likeKey = FavoritesDB::pathToKey(t->path);
+                    if (favDB.isLiked(likeKey)) {
+                        C2D_DrawRectSolid(songX + 1.f, ly + 3.f, 0.5f,
+                                          2.f, LIST_LINE_H - 6.f,
+                                          C2D_Color32(0xFF,0x70,0x90,0xFF));
+                    }
+                }
 
                 // Numero o icono play
                 if (isCur && playing) {
@@ -1276,10 +1783,30 @@ int main() {
                     float dw = 0.f, dh = 0.f;
                     C2D_TextGetDimensions(&dx, 0.42f, 0.42f, &dw, &dh);
                     C2D_DrawText(&dx, C2D_WithColor,
-                                 uiSnapCoord(SONG_SB_X - dw - 2.f),
+                                 uiSnapCoord(SONG_X_X - dw - 3.f),
                                  uiSnapCoord(ly + (LIST_LINE_H - dh) * 0.5f),
                                  0.5f, 0.42f, 0.42f,
                                  isCur ? cDim.abgr() : 0xFF525260);
+                }
+
+                // Boton X
+                {
+                    float bx = SONG_X_X + 1.f;
+                    float bh = LIST_LINE_H - 4.f;
+                    float by = ly + 2.f;
+                    bool xHit = (songMenuState == SongMenuState::None &&
+                                 tzActive == TZone::SongList && tzTapXBtn &&
+                                 (int)songScrollF + tzTapRow == idx);
+                    u32 xFill = xHit ? C2D_Color32(0x80,0x30,0x30,0xFF)
+                                     : C2D_Color32(0x3A,0x30,0x30,0xFF);
+                    drawRoundRect(bx, by, 0.45f, SONG_X_W - 2.f, bh, 3.f, xFill);
+                    C2D_Text xt; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&xt, textBuf, "x"); C2D_TextOptimize(&xt);
+                    float xw, xhh; C2D_TextGetDimensions(&xt, 0.44f, 0.44f, &xw, &xhh);
+                    C2D_DrawText(&xt, C2D_WithColor,
+                                 uiSnapCoord(bx + (SONG_X_W - 2.f - xw) * 0.5f),
+                                 uiSnapCoord(by + (bh - xhh) * 0.5f),
+                                 0.5f, 0.44f, 0.44f, C2D_Color32(0xCC,0x55,0x55,0xFF));
                 }
             }
 
@@ -1341,7 +1868,172 @@ int main() {
                 C2D_DrawImageAt(btnBar.img, 0.f, CTRL_ZONE_Y, 0.55f, nullptr, 1.f, 1.f);
         }
 
+        // ---- Modal de opciones de cancion ----
+        if (songMenuState != SongMenuState::None) {
+            // Fondo semi-opaco
+            C2D_DrawRectSolid(0, 0, 0.7f, 320.f, 240.f, C2D_Color32(0,0,0,180));
+
+            if (songMenuState == SongMenuState::Main) {
+                // Caja modal
+                // Caja mas alta para 5 opciones
+                drawRoundRectBorder(15.f, 16.f, 0.72f, 290.f, 208.f, 6.f,
+                    C2D_Color32(0x10,0x10,0x22,0xFF), cAccent.abgr(), 1.5f);
+
+                // Titulo (nombre cancion truncado)
+                const Track* mt = pl.trackAtOrder((size_t)songMenuTrackIdx);
+                if (mt) {
+                    uiDrawTextEllipsis(textBuf, mt->title, 26.f, 24.f, 278.f, 0.44f, cText.abgr(), 0.74f);
+                }
+                C2D_DrawRectSolid(20.f, 42.f, 0.73f, 280.f, 1.f, cSepLine);
+
+                // Etiqueta dinamica del like (opcion 0)
+                bool curLiked = false;
+                if (mt) curLiked = favDB.isLiked(FavoritesDB::pathToKey(mt->path));
+                const char* likeLabel = curLiked ? "Quitar de Favoritos" : "Agregar a Favoritos";
+
+                // 5 opciones: like, copiar, mover, eliminar, cancelar
+                static const float kOptY[5] = {44.f, 72.f, 100.f, 128.f, 158.f};
+                static const float kOptH[5] = {25.f, 25.f, 25.f,  25.f,  20.f};
+                for (int i = 0; i < 5; ++i) {
+                    bool pressed  = (tzModalBtn == i);
+                    bool selected = (i == songMenuCursor);
+                    u32 fill, border;
+                    if (i == 0) {
+                        // Like: color rosado/rojo suave
+                        u32 likeBase = curLiked ? C2D_Color32(0x45,0x18,0x28,0xFF)
+                                                : C2D_Color32(0x20,0x20,0x35,0xFF);
+                        fill   = pressed  ? C2D_Color32(0x60,0x25,0x35,0xFF)
+                               : selected ? C2D_Color32(0x3A,0x18,0x28,0xFF)
+                                          : likeBase;
+                        border = curLiked ? (selected ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
+                                                      : C2D_Color32(0xCC,0x50,0x70,0xFF))
+                                          : (selected ? cAccent.abgr()
+                                                      : C2D_Color32(0x38,0x38,0x58,0xFF));
+                    } else if (i == 3) {
+                        // Eliminar: rojo
+                        fill   = pressed  ? C2D_Color32(0x80,0x20,0x20,0xFF)
+                               : selected ? C2D_Color32(0x60,0x18,0x18,0xFF)
+                                          : C2D_Color32(0x40,0x18,0x18,0xFF);
+                        border = selected ? C2D_Color32(0xCC,0x44,0x44,0xFF)
+                                          : C2D_Color32(0x88,0x30,0x30,0xFF);
+                    } else if (i == 4) {
+                        // Cancelar: gris/neutro
+                        fill   = pressed  ? C2D_Color32(0x30,0x30,0x45,0xFF)
+                               : selected ? C2D_Color32(0x28,0x28,0x40,0xFF)
+                                          : C2D_Color32(0x1A,0x1A,0x2C,0xFF);
+                        border = selected ? cAccent.abgr() : C2D_Color32(0x38,0x38,0x55,0xFF);
+                    } else {
+                        fill   = pressed  ? C2D_Color32(0x25,0x38,0x37,0xFF)
+                               : selected ? C2D_Color32(0x1E,0x30,0x2E,0xFF)
+                                          : C2D_Color32(0x20,0x20,0x35,0xFF);
+                        border = selected ? cAccent.abgr() : C2D_Color32(0x38,0x38,0x58,0xFF);
+                    }
+                    drawRoundRectBorder(25.f, kOptY[i], 0.73f, 270.f, kOptH[i], 4.f,
+                                        fill, border, selected ? 1.5f : 1.f);
+
+                    const char* label = (i == 0) ? likeLabel
+                                      : (i == 1) ? "Copiar a otro playlist"
+                                      : (i == 2) ? "Mover a otro playlist"
+                                      : (i == 3) ? "Eliminar del playlist"
+                                                 : "Cancelar";
+                    u32 tcol = (i == 0) ? (curLiked ? C2D_Color32(0xFF,0x80,0xA0,0xFF) : cText.abgr())
+                             : (i == 3) ? C2D_Color32(0xDD,0x66,0x66,0xFF)
+                             : (i == 4) ? cDim.abgr()
+                             :            cText.abgr();
+                    uiDrawTextEllipsis(textBuf, label, 35.f, kOptY[i] + 5.f,
+                                       250.f, 0.44f, tcol, 0.74f);
+                }
+
+            } else if (songMenuState == SongMenuState::PlPicker) {
+                const char* title = songMenuIsMove ? "Mover a..." : "Copiar a...";
+                drawRoundRectBorder(8.f, 5.f, 0.72f, 304.f, 228.f, 6.f,
+                    C2D_Color32(0x10,0x10,0x22,0xFF), cAccent.abgr(), 1.5f);
+
+                uiDrawTextEllipsis(textBuf, title, 18.f, 13.f, 280.f, 0.46f, cText.abgr(), 0.74f);
+                C2D_DrawRectSolid(13.f, 30.f, 0.73f, 294.f, 1.f, cSepLine);
+
+                // Lista de playlists reales (excluye favoritos en idx 0).
+                // plScrInt es el desplazamiento 0-based sobre las playlists reales.
+                // El indice en catalogo = plScrInt + row + 1.
+                int plPickTotal = (int)catalog.size() - 1;  // sin contar favoritos
+                int plScrInt = (int)songMenuPlScroll;
+                const int PL_PICK_ROWS = 8;
+                for (int row = 0; row < PL_PICK_ROWS; ++row) {
+                    int catIdx = plScrInt + row + 1;  // +1 salta favoritos
+                    if (catIdx >= (int)catalog.size()) break;
+                    const PlaylistEntry* pe = catalog.at((size_t)catIdx);
+                    if (!pe || pe->isFavorites) break;
+                    float ly2 = 33.f + row * 22.f;
+                    bool pressed  = (tzModalBtn == row + 10);
+                    bool selected = (catIdx == plPickerCursor);
+                    bool isActive = (catIdx == activePlIdx);
+                    if (pressed)
+                        drawRoundRect(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f, cAccent.abgr());
+                    else if (selected)
+                        drawRoundRectBorder(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f,
+                            C2D_Color32(0x18,0x28,0x28,0xFF), cAccent.abgr(), 1.5f);
+                    else if (isActive)
+                        drawRoundRect(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f, cRowHlPl);
+                    u32 tcol2 = (isActive || selected) ? cAccent.abgr() : cText.abgr();
+                    uiDrawTextEllipsis(textBuf, pe->folder, 20.f, ly2 + 4.f,
+                                       270.f, 0.42f, tcol2, 0.74f);
+                }
+                // Scrollbar: base en playlists reales
+                drawScrollbar(298.f, 33.f, 0.73f, 5.f, 176.f,
+                              songMenuPlScroll, plPickTotal, PL_PICK_ROWS,
+                              cSepLine, cAccent.abgr());
+
+                // Boton cancelar
+                bool canPr = (tzModalBtn == 99);
+                drawRoundRectBorder(20.f, 212.f, 0.73f, 280.f, 18.f, 4.f,
+                    canPr ? C2D_Color32(0x30,0x30,0x45,0xFF)
+                          : C2D_Color32(0x1A,0x1A,0x2C,0xFF),
+                    C2D_Color32(0x38,0x38,0x55,0xFF), 1.f);
+                uiDrawTextEllipsis(textBuf, "Cancelar", 30.f, 215.f, 260.f,
+                                   0.42f, cDim.abgr(), 0.74f);
+
+            } else { // Loading
+                // Pantalla de carga — se muestra mientras el CPU hace I/O
+                C2D_DrawRectSolid(0, 0, 0.7f, 320.f, 240.f, C2D_Color32(0,0,0,220));
+                drawRoundRectBorder(35.f, 80.f, 0.72f, 250.f, 80.f, 8.f,
+                    C2D_Color32(0x10,0x10,0x22,0xFF), cAccent.abgr(), 1.5f);
+
+                const char* opMsg = pendingIsDelete ? "Eliminando..."
+                                  : (songMenuIsMove  ? "Moviendo..."
+                                                     : "Copiando...");
+                uiDrawTextEllipsis(textBuf, opMsg, 50.f, 96.f, 220.f, 0.52f, cText.abgr(), 0.74f);
+                uiDrawTextEllipsis(textBuf, "Por favor espera...", 50.f, 120.f, 220.f,
+                                   0.40f, cDim.abgr(), 0.74f);
+
+                // Barra de progreso indeterminada (estatica — se muestra mientras dura el I/O)
+                C2D_DrawRectSolid(50.f, 138.f, 0.73f, 220.f, 8.f,
+                                  C2D_Color32(0x25,0x25,0x40,0xFF));
+                drawRoundRect(50.f, 138.f, 0.74f, 220.f, 8.f, 4.f, cAccent.abgr());
+            }
+        }
+
+        // Aviso transitorio (toast) tras copiar / mover. Se dibuja sobre la
+        // pantalla inferior y desaparece solo tras ~3 s.
+        if (toastTimer > 0) {
+            toastTimer--;
+            const float bw = 300.f, bh = 26.f;
+            const float bx = (320.f - bw) * 0.5f, by = 206.f;
+            u32 fill = toastError ? C2D_Color32(0x40,0x12,0x12,0xF0)
+                                  : C2D_Color32(0x12,0x32,0x16,0xF0);
+            u32 brd  = toastError ? C2D_Color32(0xC0,0x40,0x40,0xFF)
+                                  : C2D_Color32(0x40,0xC0,0x50,0xFF);
+            drawRoundRectBorder(bx, by, 0.85f, bw, bh, 6.f, fill, brd, 1.5f);
+            uiDrawTextEllipsis(textBuf, toastMsg, bx + 12.f, by + 7.f,
+                               bw - 24.f, 0.46f, C2D_Color32(0xFF,0xFF,0xFF,0xFF), 0.86f);
+        }
+
         C3D_FrameEnd(0);
+
+        // Ejecutar operacion pendiente DESPUES de FrameEnd: la pantalla de
+        // carga ya fue enviada al GPU y es visible mientras el CPU hace el I/O.
+        if (songMenuState == SongMenuState::Loading) {
+            doFileOp();
+        }
     }
 
     // -- Limpieza --

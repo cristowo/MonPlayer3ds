@@ -1,0 +1,39 @@
+#pragma once
+#include <string>
+#include <vector>
+#include "image_loader.h"
+
+// Escanea sdmc:/music3ds/playlists/ y lista cada subcarpeta como una
+// playlist disponible. Cada entrada lleva su nombre, cuantas canciones
+// tiene y el icono (icon.png 128x128) ya cargado como textura para la
+// cuadricula del selector.
+
+struct PlaylistEntry {
+    std::string folder;       // nombre de la carpeta
+    int trackCount = 0;       // cuantos MP3/audio contiene
+    LoadedImage icon;         // icon.png cargado (icon.ok == false si no hay)
+    bool hasIcon() const { return icon.ok; }
+};
+
+class PlaylistCatalog {
+public:
+    ~PlaylistCatalog() { clear(); }
+
+    // Escanea las carpetas. Carga los iconos a textura. Debe llamarse con
+    // el GPU ya inicializado (despues de C2D_Init).
+    bool scan();
+
+    const std::vector<PlaylistEntry>& entries() const { return entries_; }
+    size_t size() const { return entries_.size(); }
+    bool empty() const { return entries_.empty(); }
+
+    const PlaylistEntry* at(size_t i) const {
+        return i < entries_.size() ? &entries_[i] : nullptr;
+    }
+
+    void clear();   // libera todas las texturas de iconos
+
+private:
+    std::vector<PlaylistEntry> entries_;
+    static int countAudio(const std::string& dir);
+};

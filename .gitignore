@@ -1,0 +1,43 @@
+# --- Salida de compilación (devkitARM / Makefile) ---
+/build/
+*.o
+*.a
+*.d
+*.elf
+*.3dsx
+*.smdh
+*.cia
+*.map
+*.lst
+
+# --- Sistema operativo ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+*~
+
+# --- Editores e IDEs ---
+.vscode/
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*.bak
+
+# --- Herramientas locales / asistentes ---
+.claude/
+.cursor/
+
+# --- Secretos y configuración local ---
+.env
+.env.*
+*.local

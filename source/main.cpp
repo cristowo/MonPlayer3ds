@@ -1,0 +1,1373 @@
+#include <3ds.h>
+#include <citro2d.h>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <atomic>
+#include <time.h>
+#include "theme.h"
+#include "playlist.h"
+#include "audio.h"
+#include "playlist_catalog.h"
+#include "image_loader.h"
+#include "metadata.h"
+#include "ui_common.h"
+#include "ui_theme_editor.h"
+#include <mpg123.h>
+
+// -----------------------------------------------------------------------
+// Utilidades globales
+// -----------------------------------------------------------------------
+
+static float clampf(float v, float lo, float hi){ return v<lo?lo:(v>hi?hi:v); }
+
+// Formatea segundos como "M:SS" o "--:--" si sec<0.
+static void fmtTime(char* buf, size_t sz, int sec) {
+    if (sec <= 0) { snprintf(buf, sz, "--:--"); return; }
+    if (sec > 35999) sec = 35999;   // cap 599:59 — nunca se excede en audio normal
+    snprintf(buf, sz, "%d:%02d", sec/60, sec%60);
+}
+
+// Rectangulo relleno con esquinas redondeadas.
+static void drawRoundRect(float x, float y, float z,
+                           float w, float h, float r, u32 col) {
+    if (r < 1.f || w < 2*r || h < 2*r) {
+        C2D_DrawRectSolid(x, y, z, w, h, col);
+        return;
+    }
+    C2D_DrawRectSolid(x+r,   y,   z, w-2*r, h,     col);
+    C2D_DrawRectSolid(x,   y+r,   z, r,     h-2*r, col);
+    C2D_DrawRectSolid(x+w-r, y+r, z, r,     h-2*r, col);
+    C2D_DrawCircleSolid(x+r,   y+r,   z, r, col);
+    C2D_DrawCircleSolid(x+w-r, y+r,   z, r, col);
+    C2D_DrawCircleSolid(x+r,   y+h-r, z, r, col);
+    C2D_DrawCircleSolid(x+w-r, y+h-r, z, r, col);
+}
+
+// Rectangulo con borde (borde exterior + relleno interior).
+static void drawRoundRectBorder(float x, float y, float z,
+                                 float w, float h, float r,
+                                 u32 fillCol, u32 borderCol, float bw) {
+    if (bw > 0.f) drawRoundRect(x, y, z, w, h, r+bw, borderCol);
+    drawRoundRect(x+bw, y+bw, z+0.01f, w-2*bw, h-2*bw,
+                  r > bw ? r-bw : 0.f, fillCol);
+}
+
+// Barra de desplazamiento con track + thumb proporcional.
+// Se oculta automaticamente si total <= visible.
+static void drawScrollbar(float sbX, float sbY, float z,
+                           float sbW, float sbH,
+                           float scroll, int total, int visible,
+                           u32 trackCol, u32 thumbCol) {
+    if (total <= visible) return;
+    C2D_DrawRectSolid(sbX, sbY, z, sbW, sbH, trackCol);
+    float thumbH = fmaxf(14.f, sbH * visible / (float)total);
+    float maxScr = (float)(total - visible);
+    float t      = (maxScr > 0.f) ? clampf(scroll / maxScr, 0.f, 1.f) : 0.f;
+    float thumbY = sbY + t * (sbH - thumbH);
+    drawRoundRect(sbX+1.f, thumbY, z+0.01f, sbW-2.f, thumbH, 2.f, thumbCol);
+}
+
+// -----------------------------------------------------------------------
+// Carga asincrona de caratula (sin cambios respecto al original)
+// -----------------------------------------------------------------------
+struct CoverJob {
+    LightLock lock;
+    std::string requestPath;
+    std::atomic<bool> hasRequest{false};
+    DecodedPixels result;
+    std::string resultPath;
+    int diag = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+};
+static CoverJob g_coverJob;
+
+// Carga de duraciones en segundo plano (una pista por iteracion).
+struct DurationJob {
+    LightLock lock;
+    std::vector<std::string> queue;
+    size_t nextIndex = 0;
+    std::atomic<uint32_t> generation{0};
+    uint32_t workGen = 0;
+
+    std::string resultPath;
+    int resultSec = 0;
+    uint32_t resultGen = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+};
+static DurationJob g_durJob;
+
+// -----------------------------------------------------------------------
+// main
+// -----------------------------------------------------------------------
+int main() {
+    romfsInit();
+    gfxInitDefault();
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+
+    aptSetSleepAllowed(false);
+    ptmuInit();
+
+    C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
+    C3D_RenderTarget* bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    C2D_TextBuf textBuf   = C2D_TextBufNew(512);
+
+    mpg123_init();
+
+    Theme theme;
+    theme.load("default");
+
+    PlaylistCatalog catalog;
+    catalog.scan();
+
+    Playlist pl;
+    bool  haveMusic  = false;
+    int   activePlIdx = -1;
+
+    AudioEngine audio;
+    bool audioOk = audio.init();
+
+    // -- Variables de scroll libre (declaradas antes de los lambdas) --
+    float songScrollF = 0.f, songScrollV = 0.f;
+    float plScrollF   = 0.f, plScrollV   = 0.f;
+
+    LightLock_Init(&g_durJob.lock);
+    g_durJob.running.store(true);
+
+    auto startDurationScan = [&](){
+        uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_durJob.lock);
+        g_durJob.queue.clear();
+        g_durJob.nextIndex = 0;
+        g_durJob.workGen = gen;
+        const Track* cur = pl.current();
+        if (cur) g_durJob.queue.push_back(cur->path);
+        for (size_t i = 0; i < pl.size(); ++i) {
+            const Track* t = pl.trackAtIndex(i);
+            if (t && (!cur || t->path != cur->path))
+                g_durJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_durJob.lock);
+    };
+
+    auto pollDurations = [&](){
+        while (g_durJob.resultReady.load()) {
+            LightLock_Lock(&g_durJob.lock);
+            std::string path = g_durJob.resultPath;
+            int sec = g_durJob.resultSec;
+            uint32_t gen = g_durJob.resultGen;
+            g_durJob.resultReady.store(false);
+            LightLock_Unlock(&g_durJob.lock);
+            if (gen == g_durJob.workGen && sec > 0)
+                pl.setDurationForPath(path, sec);
+        }
+    };
+
+    // -- Abre una playlist y reinicia el scroll de canciones --
+    auto openPlaylist = [&](size_t i){
+        const PlaylistEntry* pe = catalog.at(i);
+        if (!pe) return;
+        haveMusic    = pl.load(pe->folder);
+        activePlIdx  = (int)i;
+        songScrollF  = 0.f;
+        songScrollV  = 0.f;
+        pl.setRepeat(Playlist::Repeat::All);
+        startDurationScan();
+        if (audioOk && haveMusic && pl.current())
+            audio.play(pl.current()->path);
+    };
+
+    // -- Barra de botones 320x36 --
+    LoadedImage btnBar = loadPngImage("sdmc:/music3ds/icons/buttons.png");
+
+    // -- Iconos de la barra de estado superior --
+    // Bateria: [0-4] = niveles 1-5 (20%-100%), [5] = cargando
+    LoadedImage icBatt[6];
+    {
+        const char* p[6] = {
+            "sdmc:/music3ds/icons/batt_1.png",
+            "sdmc:/music3ds/icons/batt_2.png",
+            "sdmc:/music3ds/icons/batt_3.png",
+            "sdmc:/music3ds/icons/batt_4.png",
+            "sdmc:/music3ds/icons/batt_5.png",
+            "sdmc:/music3ds/icons/batt_charging.png"
+        };
+        for (int i = 0; i < 6; ++i) icBatt[i] = loadPngImage(p[i]);
+    }
+    LoadedImage icShuffle   = loadPngImage("sdmc:/music3ds/icons/shuffle.png");
+    LoadedImage icRepeatAll = loadPngImage("sdmc:/music3ds/icons/repeat_all.png");
+    LoadedImage icRepeatOne = loadPngImage("sdmc:/music3ds/icons/repeat_one.png");
+    LoadedImage defaultCoverImg    = loadPngImage("sdmc:/music3ds/icons/default_cover.png");
+    LoadedImage defaultPlaylistImg = loadPngImage("sdmc:/music3ds/icons/default_playlist.png");
+    LoadedImage icPlaySmall        = loadPngImage("sdmc:/music3ds/icons/play_small.png");
+
+    // -- Carga asincrona de caratula --
+    LoadedImage currentCover;
+    std::string coverForPath;
+
+    LightLock_Init(&g_coverJob.lock);
+    g_coverJob.running.store(true);
+
+    auto coverThreadFn = +[](void*){
+        while (g_coverJob.running.load()) {
+            if (g_coverJob.hasRequest.exchange(false)) {
+                LightLock_Lock(&g_coverJob.lock);
+                std::string path = g_coverJob.requestPath;
+                LightLock_Unlock(&g_coverJob.lock);
+                DecodedPixels px; int diag = 0;
+                std::vector<uint8_t> cov = readCoverFast(path);
+                if (cov.empty()) diag = 1;
+                else {
+                    px = decodeImageToPixels(cov.data(), cov.size(), 128);
+                    if (px.ok)
+                        applyRoundCornerMask(px, 6.f * (float)px.w / 124.f);
+                    else
+                        diag = 2;
+                }
+                LightLock_Lock(&g_coverJob.lock);
+                g_coverJob.result = std::move(px);
+                g_coverJob.resultPath = path;
+                g_coverJob.diag = diag;
+                g_coverJob.resultReady.store(true);
+                LightLock_Unlock(&g_coverJob.lock);
+            }
+            svcSleepThread(20 * 1000000LL);
+        }
+    };
+    s32 mainPrio = 0x30;
+    svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
+    Thread coverThread = threadCreate(coverThreadFn, nullptr, 32*1024,
+                                      mainPrio+1, -1, false);
+
+    auto durationThreadFn = +[](void*){
+        while (g_durJob.running.load()) {
+            std::string path;
+            uint32_t gen = 0;
+            bool work = false;
+
+            LightLock_Lock(&g_durJob.lock);
+            if (g_durJob.nextIndex < g_durJob.queue.size()) {
+                path = g_durJob.queue[g_durJob.nextIndex++];
+                gen = g_durJob.workGen;
+                work = true;
+            }
+            LightLock_Unlock(&g_durJob.lock);
+
+            if (work) {
+                int sec = readTrackDurationSec(path);
+                LightLock_Lock(&g_durJob.lock);
+                if (gen == g_durJob.workGen) {
+                    g_durJob.resultPath = path;
+                    g_durJob.resultSec = sec;
+                    g_durJob.resultGen = gen;
+                    g_durJob.resultReady.store(true);
+                }
+                LightLock_Unlock(&g_durJob.lock);
+                svcSleepThread(4 * 1000000LL);
+            } else {
+                svcSleepThread(25 * 1000000LL);
+            }
+        }
+    };
+    Thread durationThread = threadCreate(durationThreadFn, nullptr, 32*1024,
+                                         mainPrio+2, -1, false);
+
+    auto refreshCover = [&](){
+        const Track* cur = pl.current();
+        std::string path = cur ? cur->path : "";
+        if (path == coverForPath) return;
+        coverForPath = path;
+        currentCover.free();
+        if (!path.empty()) {
+            LightLock_Lock(&g_coverJob.lock);
+            g_coverJob.requestPath = path;
+            LightLock_Unlock(&g_coverJob.lock);
+            g_coverJob.resultReady.store(false);
+            g_coverJob.hasRequest.store(true);
+        }
+    };
+
+    auto pollCover = [&](){
+        if (!g_coverJob.resultReady.load()) return;
+        LightLock_Lock(&g_coverJob.lock);
+        DecodedPixels px    = std::move(g_coverJob.result);
+        std::string forPath = g_coverJob.resultPath;
+        g_coverJob.resultReady.store(false);
+        LightLock_Unlock(&g_coverJob.lock);
+        if (forPath == coverForPath && px.ok) {
+            currentCover.free();
+            currentCover = uploadPixelsToGpu(px);
+        }
+    };
+
+    // -- Colores base (claves existentes en theme.cfg) --
+    Color cBgTop  = theme.getColor("color.bg_top",     Color(20,20,28));
+    Color cBgBot  = theme.getColor("color.bg_bottom",  Color(26,26,38));
+    Color cText   = theme.getColor("color.text",       Color(237,237,239));
+    Color cDim    = theme.getColor("color.text_dim",   Color(122,122,142));
+    Color cAccent = theme.getColor("color.accent",     Color(90,200,170));
+    Color cBar    = theme.getColor("color.progress",   Color(90,200,170));
+
+    // -- Colores de la UI (claves nuevas en theme.cfg, con defaults acordes) --
+    u32 cPanelBg   = theme.getColor("color.panel",     Color(17,17,32)).abgr();
+    u32 cSepLine   = theme.getColor("color.separator", Color(37,37,58)).abgr();
+    u32 cRowHlSong = theme.getColor("color.row_active",Color(21,32,48)).abgr();
+    u32 cRowHlPl   = cRowHlSong;
+    u32 cBtnNormal = theme.getColor("color.button",    Color(32,32,54)).abgr();
+    u32 cBtnActive = cAccent.abgr();
+
+    // Lambda para recargar colores y layout tras guardar un tema.
+    auto reloadThemeColors = [&]() {
+        cBgTop     = theme.getColor("color.bg_top",     Color(20,20,28));
+        cBgBot     = theme.getColor("color.bg_bottom",  Color(26,26,38));
+        cText      = theme.getColor("color.text",       Color(237,237,239));
+        cDim       = theme.getColor("color.text_dim",   Color(122,122,142));
+        cAccent    = theme.getColor("color.accent",     Color(90,200,170));
+        cBar       = theme.getColor("color.progress",   Color(90,200,170));
+        cPanelBg   = theme.getColor("color.panel",      Color(17,17,32)).abgr();
+        cSepLine   = theme.getColor("color.separator",  Color(37,37,58)).abgr();
+        cRowHlSong = theme.getColor("color.row_active", Color(21,32,48)).abgr();
+        cRowHlPl   = cRowHlSong;
+        cBtnNormal = theme.getColor("color.button",     Color(32,32,54)).abgr();
+        cBtnActive = cAccent.abgr();
+    };
+
+    // Estado del editor de tema
+    ThemeEditorState teState;
+
+    bool shuffle = false;
+
+    // -- Visualizador: 20 barras con fases distintas --
+    const int NBARS = 20;
+    float barPhase[NBARS], barVal[NBARS];
+    for (int i = 0; i < NBARS; i++) {
+        barPhase[i] = i * (6.2832f / NBARS);
+        barVal[i]   = 0.f;
+    }
+
+    float clock = 0.f;
+    const float DT = 1.f/60.f;
+
+    // -----------------------------------------------------------------------
+    // Constantes de layout - PANTALLA SUPERIOR (400x240)
+    // -----------------------------------------------------------------------
+    const float TOP_STATUS_H  = 14.f;
+    const float TOP_PROG_H    = 18.f;
+    const float TOP_CONTENT_Y = TOP_STATUS_H;                        // 14
+    const float TOP_CONTENT_H = 240.f - TOP_STATUS_H - TOP_PROG_H;  // 208
+    const float TOP_PROG_Y    = 240.f - TOP_PROG_H;                  // 222
+
+    // Zona izquierda: caratula (35% = 140px) — tamano y borde desde theme.cfg
+    const float ART_ZONE_W = 144.f;
+    float ART_S      = theme.getFloat("layout.cover_size",   124.f);
+    float ART_RADIUS = theme.getFloat("layout.cover_radius",   6.f);
+    float ART_X      = (ART_ZONE_W - ART_S) * 0.5f;
+    float ART_Y      = TOP_CONTENT_Y + (TOP_CONTENT_H - ART_S) * 0.5f;
+
+    // Zona derecha: visualizador + info
+    const float INFO_X     = ART_ZONE_W + 4.f;  // 148
+    const float INFO_W     = 400.f - INFO_X - 4.f; // ~248
+
+    // Visualizador (20 barras, altura a la mitad, centrado verticalmente)
+    const float VIS_BAR_W   = 8.f;
+    const float VIS_BAR_GAP = 3.f;
+    const float VIS_TOTAL_W = NBARS * VIS_BAR_W + (NBARS-1) * VIS_BAR_GAP; // 217
+    const float VIS_X0      = INFO_X + (INFO_W - VIS_TOTAL_W) * 0.5f;      // ~163
+    const float VIS_H       = 46.f;   // mitad de la altura original (92)
+    const float VIS_Y_BOT   = TOP_CONTENT_Y + 100.f;  // centrado con bloque de texto (~114)
+
+    // Texto alineado exactamente con la caja de las barras
+    const float TEXT_X      = VIS_X0;
+    const float TEXT_W      = VIS_TOTAL_W;
+    const float SONG_TITLE_Y = TOP_CONTENT_Y + 108.f;
+    const float SONG_ARST_Y  = TOP_CONTENT_Y + 126.f;
+    const float SONG_ALBUM_Y = TOP_CONTENT_Y + 141.f;
+
+    // Barra de progreso (pantalla superior, solo decorativa - sin thumb)
+    const float TOP_PB_X   = 36.f;
+    const float TOP_PB_W   = 326.f;  // 36+326 = 362
+    const float TOP_PB_Y   = TOP_PROG_Y + 7.f;
+
+    // -----------------------------------------------------------------------
+    // Constantes de layout - PANTALLA INFERIOR (320x240)
+    // -----------------------------------------------------------------------
+    const float HEADER_H       = 16.f;
+    const float LIST_LINE_H    = 22.f;
+    const int   LIST_MAX_LINES = 7;        // 7 * 22 = 154px
+    const float LIST_Y0        = HEADER_H; // lista empieza bajo el header
+    const float LIST_H         = LIST_MAX_LINES * LIST_LINE_H;  // 154
+    const float NUM_W          = 24.f;     // ancho columna numero / icono play
+
+    // Barra de seek (interactiva)
+    const float SEEK_ZONE_Y = LIST_Y0 + LIST_H + 2.f;  // 172
+    const float SEEK_ZONE_H = 22.f;
+    const float SEEK_X      = 36.f;
+    const float SEEK_Y      = SEEK_ZONE_Y + 8.f;
+    const float SEEK_W      = 228.f;
+
+    // Boton saltar a cancion actual (movido al header de canciones)
+    const float JUMP_W = 20.f, JUMP_H = 12.f;
+    const float JUMP_X = 292.f;            // SONG_SB_X(314) - JUMP_W - 2
+    const float JUMP_Y = (HEADER_H - JUMP_H) * 0.5f;
+
+    // Controles (5 botones)
+    const float CTRL_ZONE_Y = SEEK_ZONE_Y + SEEK_ZONE_H + 2.f;  // 202
+    const float CTRL_H      = 36.f;
+
+    // -- Barra de botones: 320x36, encaja exacto en el area de controles --
+    // Layout: 5px borde + 58px btn + 5px gap ... + 5px borde = 320px
+    //         5px borde + 26px btn + 5px borde               = 36px
+    // Orden botones: 0=shuffle, 1=prev, 2=play/pause, 3=next, 4=repeat
+    static const float kBtnPX[5] = { 5.f, 68.f, 131.f, 194.f, 257.f };
+    static const float kBtnPW    = 58.f;
+    static const float kBtnPY    = 5.f;    // offset vertical dentro del PNG
+    static const float kBtnPH    = 26.f;   // alto del boton dentro del PNG
+    // Colores de botones
+    const u32 kColOff    = C2D_Color32(0x34, 0x34, 0x39, 0xFF); // inactivo  relleno
+    const u32 kBorderOff = C2D_Color32(0x4C, 0x4D, 0x51, 0xFF); // inactivo  borde
+    const u32 kColOn     = C2D_Color32(0x25, 0x38, 0x37, 0xFF); // activo    relleno
+    const u32 kBorderOn  = C2D_Color32(0x64, 0xD6, 0xB6, 0xFF); // activo    borde
+    const u32 kColPres   = C2D_Color32(0x3A, 0x58, 0x50, 0xFF); // presionado relleno (mas claro)
+    // presionado borde = kBorderOn
+
+    // Columna izquierda: playlists (ancho animado)
+    const float PL_COL_FULL = 90.f;
+    const float PL_SB_W     = 5.f;
+    const float SEP_COL_W   = 2.f;
+    // Columna derecha: siempre termina en x=319
+    const float SONG_SB_W   = 5.f;
+    const float SONG_SB_X   = 314.f;  // fijo en el borde derecho
+
+    // Selector (pantalla superior, sin cambios)
+    const int   SEL_COLS = 3;
+    const float SEL_CELL = 110.f, SEL_ICON = 96.f;
+    const float SEL_X0   = 28.f,  SEL_Y0   = 30.f;
+    int selIndex = 0;
+
+    // -----------------------------------------------------------------------
+    // Estado de animacion / UI
+    // -----------------------------------------------------------------------
+    bool  showPlCol   = true;
+    float plColAnimF  = 1.f;   // 0=oculto, 1=visible
+
+    // Barra de progreso interactiva (pantalla inferior)
+    bool  draggingBar = false;
+    float dragFrac    = 0.f;
+
+    // Bateria y hora (actualizacion periodica)
+    u8  battLevel        = 0;   // nivel 0-5 via PTMU
+    u8  battCharging     = 0;   // 1 si esta cargando
+    int battUpdateTimer  = 0;
+    int timeUpdateTimer  = 0;
+    char statusTimeStr[12] = "--:--";
+    char statusDateStr[12] = "--/--";
+
+    // Microcortes de la pantalla tactil
+    bool touchActivePrev   = false;
+    int  touchReleaseGrace = 0;
+
+    // Gesto tactil
+    enum class TZone {
+        None, Ctrl, Progress, Jump,
+        PlList, PlSB,
+        SongList, SongSB
+    };
+    TZone tzActive   = TZone::None;
+    float tzStartX   = 0.f, tzStartY = 0.f;
+    float tzLastY    = 0.f;
+    float tzVelocity = 0.f;
+    bool  tzMoved    = false;
+    int   tzTapRow   = -1;
+    int   tzTapBtn   = -1;
+
+    // Determina zona tactil en la pantalla inferior del reproductor.
+    // plColW: ancho actual de la columna de playlists (puede estar animando).
+    auto getZone = [&](int tx, int ty, float plColW) -> TZone {
+        // Controles (y inferior)
+        if (ty >= (int)CTRL_ZONE_Y) return TZone::Ctrl;
+        // Seek bar
+        if (ty >= (int)SEEK_ZONE_Y) return TZone::Progress;
+        // Header
+        if (ty < (int)LIST_Y0) {
+            if (tx >= (int)JUMP_X && tx < (int)(JUMP_X+JUMP_W)) return TZone::Jump;
+            return TZone::None;
+        }
+        // Lista
+        if (ty < (int)(LIST_Y0 + LIST_H)) {
+            float sepX = plColW + SEP_COL_W;
+            if (plColW > 4.f) {
+                float sbX = plColW - PL_SB_W;
+                if (tx >= (int)sbX && tx < (int)plColW) return TZone::PlSB;
+                if (tx < (int)sepX) return TZone::PlList;
+            }
+            if (tx >= (int)SONG_SB_X) return TZone::SongSB;
+            return TZone::SongList;
+        }
+        return TZone::None;
+    };
+
+
+    enum class Screen { Selector, Player, ThemeEditor };
+    Screen screen = Screen::Selector;
+
+    // -----------------------------------------------------------------------
+    // BUCLE PRINCIPAL
+    // -----------------------------------------------------------------------
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kDown = hidKeysDown();
+        // START sale de la app solo fuera del editor de tema
+        if ((kDown & KEY_START) && screen != Screen::ThemeEditor) break;
+
+        // L/R cambian de pista incluso con la tapa cerrada
+        if (screen == Screen::Player && haveMusic) {
+            if (kDown & KEY_R) { const Track* t=pl.next(); if(t&&audioOk) audio.play(t->path); }
+            if (kDown & KEY_L) { const Track* t=pl.prev(); if(t&&audioOk) audio.play(t->path); }
+        }
+
+        u8 shellState = 1;
+        PTMU_GetShellState(&shellState);
+        bool lidClosed = (shellState == 0);
+
+        if (lidClosed) {
+            if (audioOk && audio.finished()) {
+                audio.clearFinished();
+                const Track* t = pl.next();
+                if (t) audio.play(t->path);
+            }
+            refreshCover();
+            pollDurations();
+            svcSleepThread(50 * 1000000LL);
+            continue;
+        }
+
+        // == THEME EDITOR ==
+        if (screen == Screen::ThemeEditor) {
+            bool saved = false;
+            bool stillIn = teUpdate(teState, kDown, hidKeysHeld(), saved);
+            if (!stillIn) {
+                if (saved) {
+                    theme.load("default");
+                    reloadThemeColors();
+                    ART_S      = theme.getFloat("layout.cover_size",   124.f);
+                    ART_RADIUS = theme.getFloat("layout.cover_radius",   6.f);
+                    ART_X      = (ART_ZONE_W - ART_S) * 0.5f;
+                    ART_Y      = TOP_CONTENT_Y + (TOP_CONTENT_H - ART_S) * 0.5f;
+                }
+                screen = Screen::Selector;
+            }
+            clock += DT;
+            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            u32 bgT = teState.params.size() > 0 ? teState.params[0].colorVal.abgr() : cBgTop.abgr();
+            u32 bgB = teState.params.size() > 1 ? teState.params[1].colorVal.abgr() : cBgBot.abgr();
+            C2D_TargetClear(top, bgT); C2D_SceneBegin(top);
+            teDrawTop(textBuf, teState);
+            C2D_TargetClear(bot, bgB); C2D_SceneBegin(bot);
+            teDrawBot(textBuf, teState);
+            C3D_FrameEnd(0);
+            continue;
+        }
+
+        // == SELECTOR ==
+        if (screen == Screen::Selector) {
+            int total = (int)catalog.size();
+            if (kDown & KEY_SELECT) {
+                teInit(teState, theme);
+                screen = Screen::ThemeEditor;
+                C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+                C2D_TargetClear(top, cBgTop.abgr()); C2D_SceneBegin(top);
+                teDrawTop(textBuf, teState);
+                C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
+                teDrawBot(textBuf, teState);
+                C3D_FrameEnd(0);
+                continue;
+            }
+            if (total > 0) {
+                if (kDown & KEY_RIGHT) selIndex = (selIndex+1)%total;
+                if (kDown & KEY_LEFT)  selIndex = (selIndex-1+total)%total;
+                if (kDown & KEY_DOWN)  selIndex = selIndex+SEL_COLS < total ? selIndex+SEL_COLS : selIndex;
+                if (kDown & KEY_UP)    selIndex = selIndex-SEL_COLS >= 0 ? selIndex-SEL_COLS : selIndex;
+                if (kDown & KEY_A)     { openPlaylist((size_t)selIndex); screen = Screen::Player; touchActivePrev = true; }
+            }
+            touchPosition ts; hidTouchRead(&ts);
+            if (kDown & KEY_TOUCH) {
+                for (int i = 0; i < total; ++i) {
+                    int c=i%SEL_COLS, r=i/SEL_COLS;
+                    float cx=SEL_X0+c*SEL_CELL, cy=SEL_Y0+r*SEL_CELL;
+                    if (ts.px>=cx && ts.px<cx+SEL_ICON && ts.py>=cy && ts.py<cy+SEL_ICON) {
+                        selIndex=i; openPlaylist((size_t)i); screen=Screen::Player; touchActivePrev=true; break;
+                    }
+                }
+            }
+            clock += DT;
+
+            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            C2D_TargetClear(top, cBgTop.abgr()); C2D_SceneBegin(top);
+            Color acc = theme.getColor("color.accent",   Color(82,196,162));
+            Color txt = theme.getColor("color.text",     Color(238,238,238));
+            Color dim = theme.getColor("color.text_dim", Color(130,130,145));
+            if (catalog.empty()) {
+                C2D_Text tx; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tx, textBuf, "No hay playlists en sdmc:/music3ds/playlists/");
+                C2D_TextOptimize(&tx);
+                C2D_DrawText(&tx, C2D_WithColor, 20, 108, 0.5f, 0.48f, 0.48f, dim.abgr());
+            }
+            for (int i = 0; i < total; ++i) {
+                const PlaylistEntry* pe = catalog.at(i);
+                int col=i%SEL_COLS, row=i/SEL_COLS;
+                float cx=SEL_X0+col*SEL_CELL, cy=SEL_Y0+row*SEL_CELL;
+                bool sel=(i==selIndex);
+                if (sel) drawRoundRectBorder(cx-5,cy-5,0.3f,SEL_ICON+10,SEL_ICON+10,
+                                              6.f,0xFF282836,acc.abgr(),2.f);
+                {
+                    const LoadedImage& iconImg = pe->hasIcon() ? pe->icon : defaultPlaylistImg;
+                    uiDrawGridTile(iconImg, cx, cy, 0.5f, SEL_ICON, 6.f, 0xFF30303E, 3.f, 3.f);
+                }
+            }
+            if (!catalog.empty()) {
+                const PlaylistEntry* pe = catalog.at(selIndex);
+                if (pe) {
+                    char info[128]; snprintf(info,sizeof(info),"%s  (%d)",pe->folder.c_str(),pe->trackCount);
+                    C2D_Text tx2; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&tx2,textBuf,info); C2D_TextOptimize(&tx2);
+                    C2D_DrawText(&tx2,C2D_WithColor,SEL_X0,216,0.5f,0.52f,0.52f,txt.abgr());
+                }
+            }
+            C2D_TargetClear(bot, cBgBot.abgr()); C2D_SceneBegin(bot);
+            {
+                C2D_Text tx2; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tx2, textBuf, "Elige una playlist\nD-pad o toca un icono\nA=abrir   START=salir\nSELECT=configurar tema");
+                C2D_TextOptimize(&tx2);
+                C2D_DrawText(&tx2, C2D_WithColor, 20, 60, 0.5f, 0.50f,0.50f, txt.abgr());
+            }
+            C3D_FrameEnd(0);
+            continue;
+        }
+
+        // == REPRODUCTOR ==
+
+        // -- Botones fisicos --
+        if (kDown & KEY_SELECT) { screen = Screen::Selector; continue; }
+        if (kDown & KEY_A)  { if (audioOk) audio.togglePause(); }
+        if (kDown & KEY_B)  { showPlCol = !showPlCol; }
+        if (kDown & KEY_X)  { shuffle = !shuffle; pl.setShuffle(shuffle); }
+        if (kDown & KEY_Y)  {
+            auto r = pl.repeat();
+            r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
+                (r==Playlist::Repeat::All) ? Playlist::Repeat::One : Playlist::Repeat::Off;
+            pl.setRepeat(r);
+        }
+
+        // -- Actualizar animacion de columna de playlists --
+        {
+            float target = showPlCol ? 1.f : 0.f;
+            plColAnimF += (target - plColAnimF) * 0.22f;
+            if (fabsf(plColAnimF - target) < 0.005f) plColAnimF = target;
+        }
+
+        // Panel playlists: al ocultar, primero iconos; al mostrar, primero ancho.
+        float plWidthT = 0.f, plIconT = 0.f;
+        uiPlaylistPanelLayout(plColAnimF, plWidthT, plIconT);
+        float plColW = PL_COL_FULL * plWidthT;
+        float sepW   = (plColW > 1.f) ? SEP_COL_W : 0.f;
+        float songX  = plColW + sepW;
+
+
+        // -- Actualizar bateria y hora periodicamente --
+        if (++battUpdateTimer >= 180) {
+            battUpdateTimer = 0;
+            PTMU_GetBatteryLevel(&battLevel);
+            PTMU_GetBatteryChargeState(&battCharging);
+        }
+        if (++timeUpdateTimer >= 60) {
+            timeUpdateTimer = 0;
+            time_t now = time(nullptr);
+            struct tm* lt = localtime(&now);
+            if (lt) {
+                snprintf(statusTimeStr, sizeof(statusTimeStr), "%02d:%02d",
+                         lt->tm_hour, lt->tm_min);
+                snprintf(statusDateStr, sizeof(statusDateStr), "%02d/%02d",
+                         lt->tm_mday & 0xFF, (lt->tm_mon+1) & 0xFF);
+            }
+        }
+
+        // -- Touch: lectura con tolerancia a microcortes --
+        u32 kHeld = hidKeysHeld();
+        touchPosition touch; hidTouchRead(&touch);
+        bool touchRaw = (touch.px != 0 || touch.py != 0) && (kHeld & KEY_TOUCH);
+        bool touchActive;
+        if (touchRaw) { touchReleaseGrace=0; touchActive=true; }
+        else { if (++touchReleaseGrace>=3) touchActive=false; else touchActive=touchActivePrev; }
+        bool touchJustPressed  =  touchActive && !touchActivePrev;
+        bool touchJustReleased = !touchActive &&  touchActivePrev;
+
+        // -- Gesto: inicio --
+        if (touchJustPressed) {
+            int tx=(int)touch.px, ty=(int)touch.py;
+            TZone z = getZone(tx, ty, plColW);
+            tzActive=z; tzStartX=(float)tx; tzStartY=(float)ty;
+            tzLastY=(float)ty; tzMoved=false; tzVelocity=0.f;
+            tzTapRow=-1; tzTapBtn=-1;
+
+            if (z == TZone::Ctrl) {
+                // Zonas de toque: centro entre botones adyacentes
+                // centros: 34, 97, 160, 223, 286  ->  limites: 65, 128, 191, 254
+                tzTapBtn = (tx < 65)  ? 0
+                         : (tx < 128) ? 1
+                         : (tx < 191) ? 2
+                         : (tx < 254) ? 3
+                         :              4;
+            } else if (z == TZone::Progress) {
+                draggingBar=true;
+                dragFrac=clampf((touch.px-SEEK_X)/SEEK_W,0.f,1.f);
+            } else if (z == TZone::PlList) {
+                plScrollV=0.f;
+                int row=(int)((ty - (int)LIST_Y0)/LIST_LINE_H);
+                if (row>=0 && row<LIST_MAX_LINES) tzTapRow=row;
+            } else if (z == TZone::SongList) {
+                songScrollV=0.f;
+                int row=(int)((ty - (int)LIST_Y0)/LIST_LINE_H);
+                if (row>=0 && row<LIST_MAX_LINES) tzTapRow=row;
+            } else if (z == TZone::PlSB) {
+                plScrollV=0.f;
+                int tot=(int)catalog.size();
+                if (tot>LIST_MAX_LINES) {
+                    float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
+                    float uH=tH-tmH;
+                    float t2=clampf(((float)ty-LIST_Y0-tmH*0.5f)/uH,0.f,1.f);
+                    plScrollF=t2*(float)(tot-LIST_MAX_LINES);
+                }
+            } else if (z == TZone::SongSB) {
+                songScrollV=0.f;
+                int tot=(int)pl.size();
+                if (tot>LIST_MAX_LINES) {
+                    float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
+                    float uH=tH-tmH;
+                    float t2=clampf(((float)ty-LIST_Y0-tmH*0.5f)/uH,0.f,1.f);
+                    songScrollF=t2*(float)(tot-LIST_MAX_LINES);
+                }
+            }
+        }
+
+        // -- Gesto: mantenido --
+        if (touchActive && touchActivePrev && tzActive!=TZone::None) {
+            float dy = touchRaw ? (float)touch.py - tzLastY : 0.f;
+            if (touchRaw) {
+                tzLastY = (float)touch.py;
+                // Solo medir movimiento con datos reales: durante los frames de
+                // gracia (touch.px/py = 0) no recalcular para no cancelar taps.
+                float dist = fabsf((float)touch.px - tzStartX)
+                           + fabsf((float)touch.py - tzStartY);
+                if (dist > 8.f) tzMoved = true;
+            }
+
+            if (tzActive==TZone::Progress && touchRaw) {
+                dragFrac=clampf((touch.px-SEEK_X)/SEEK_W,0.f,1.f);
+            } else if (tzActive==TZone::PlList && tzMoved) {
+                float delta=-dy/LIST_LINE_H;
+                int mx=(int)catalog.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+                plScrollF=clampf(plScrollF+delta,0.f,(float)mx);
+                tzVelocity=delta;
+            } else if (tzActive==TZone::SongList && tzMoved) {
+                float delta=-dy/LIST_LINE_H;
+                int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+                songScrollF=clampf(songScrollF+delta,0.f,(float)mx);
+                tzVelocity=delta;
+            } else if (tzActive==TZone::PlSB) {
+                int tot=(int)catalog.size();
+                if (tot>LIST_MAX_LINES) {
+                    float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
+                    float uH=tH-tmH;
+                    float t2=clampf(((float)touch.py-LIST_Y0-tmH*0.5f)/uH,0.f,1.f);
+                    plScrollF=t2*(float)(tot-LIST_MAX_LINES);
+                }
+            } else if (tzActive==TZone::SongSB) {
+                int tot=(int)pl.size();
+                if (tot>LIST_MAX_LINES) {
+                    float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
+                    float uH=tH-tmH;
+                    float t2=clampf(((float)touch.py-LIST_Y0-tmH*0.5f)/uH,0.f,1.f);
+                    songScrollF=t2*(float)(tot-LIST_MAX_LINES);
+                }
+            }
+        }
+
+        // -- Gesto: soltar --
+        if (touchJustReleased) {
+            if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
+                auto playCur=[&](){ if(audioOk&&pl.current()) audio.play(pl.current()->path); };
+                switch(tzTapBtn) {
+                    case 0: shuffle=!shuffle; pl.setShuffle(shuffle); break;         // SHF [X]
+                    case 1: if(haveMusic){pl.prev(); playCur(); refreshCover();} break; // << [L]
+                    case 2: if(audioOk) audio.togglePause(); break;                   // >/|| [A]
+                    case 3: if(haveMusic){pl.next(); playCur(); refreshCover();} break; // >> [R]
+                    case 4: {                                                          // RPT [Y]
+                        auto r=pl.repeat();
+                        r=(r==Playlist::Repeat::Off)?Playlist::Repeat::All:
+                          (r==Playlist::Repeat::All)?Playlist::Repeat::One:Playlist::Repeat::Off;
+                        pl.setRepeat(r);
+                    } break;
+                }
+            } else if (tzActive==TZone::Progress) {
+                if (audioOk) audio.seekTo(dragFrac * audio.durationSeconds());
+                draggingBar=false;
+            } else if (tzActive==TZone::Jump && !tzMoved) {
+                int cur=(int)pl.currentOrderIndex();
+                int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+                songScrollF=clampf((float)(cur-LIST_MAX_LINES/2),0.f,(float)mx);
+                songScrollV=0.f;
+            } else if (tzActive==TZone::PlList) {
+                if (!tzMoved && tzTapRow>=0) {
+                    int idx=(int)plScrollF+tzTapRow;
+                    if (idx>=0 && idx<(int)catalog.size()) {
+                        openPlaylist((size_t)idx); refreshCover();
+                    }
+                } else if (tzMoved) plScrollV=tzVelocity;
+            } else if (tzActive==TZone::SongList) {
+                if (!tzMoved && tzTapRow>=0) {
+                    int idx=(int)songScrollF+tzTapRow;
+                    if (idx>=0 && idx<(int)pl.size()) {
+                        const Track* t=pl.jumpToOrder((size_t)idx);
+                        if (t&&audioOk) { audio.play(t->path); refreshCover(); }
+                    }
+                } else if (tzMoved) songScrollV=tzVelocity;
+            }
+            tzActive=TZone::None;
+        }
+        touchActivePrev=touchActive;
+
+        // -- Inercia --
+        { int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+          songScrollF+=songScrollV; songScrollV*=0.85f;
+          if(fabsf(songScrollV)<0.01f) songScrollV=0.f;
+          if(songScrollF<0.f){songScrollF=0.f;songScrollV=0.f;}
+          if(songScrollF>(float)mx){songScrollF=(float)mx;songScrollV=0.f;} }
+        { int mx=(int)catalog.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+          plScrollF+=plScrollV; plScrollV*=0.85f;
+          if(fabsf(plScrollV)<0.01f) plScrollV=0.f;
+          if(plScrollF<0.f){plScrollF=0.f;plScrollV=0.f;}
+          if(plScrollF>(float)mx){plScrollF=(float)mx;plScrollV=0.f;} }
+
+        // -- Estado de audio --
+        bool  playing  = audioOk && !audio.isPaused() && audio.hasTrack();
+        float trackPos = audioOk ? (float)audio.positionSeconds() : 0.f;
+        float trackLen = audioOk ? (float)audio.durationSeconds() : 0.f;
+        if (trackLen <= 0.f) trackLen = 1.f;
+
+        if (audioOk && haveMusic && pl.current()) {
+            int dur = (int)audio.durationSeconds();
+            if (dur > 0)
+                pl.setDurationForPath(pl.current()->path, dur);
+        }
+
+        if (audioOk && audio.finished()) {
+            audio.clearFinished();
+            const Track* t=pl.next();
+            if (t) { audio.play(t->path); refreshCover(); }
+        }
+        refreshCover();
+        pollDurations();
+        // pollCover() se llama DESPUES de C3D_FrameBegin para garantizar que
+        // el GPU ya termino el frame anterior antes de liberar la textura vieja.
+
+        // -- Animacion --
+        clock += DT;
+        for (int i=0;i<NBARS;i++) barPhase[i]+=DT*(1.8f+i*0.25f);
+
+        int songScroll = (int)songScrollF;
+        int plScroll   = (int)plScrollF;
+        int curSong    = (int)pl.currentOrderIndex();
+
+        // ================================================================
+        // DIBUJO - PANTALLA SUPERIOR
+        // ================================================================
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        pollCover();   // GPU ya no usa la textura anterior: seguro liberarla
+        C2D_TargetClear(top, cBgTop.abgr());
+        C2D_SceneBegin(top);
+
+        // Fondo del area de progreso (strip inferior — un punto mas oscuro que el fondo)
+        C2D_DrawRectSolid(0, TOP_PROG_Y, 0.1f, 400.f, TOP_PROG_H, cPanelBg);
+
+        // ---- Barra de estado (y=0..14) ----
+        C2D_DrawRectSolid(0, 0, 0.2f, 400.f, TOP_STATUS_H-1.f, cPanelBg);
+        C2D_DrawRectSolid(0, TOP_STATUS_H-1.f, 0.2f, 400.f, 1.f, cSepLine);
+
+        // Indicadores izquierda: shuffle y repeat (solo si activos)
+        {
+            float ix = 4.f;
+            if (shuffle) {
+                if (icShuffle.ok) {
+                    C2D_ImageTint t; C2D_PlainImageTint(&t, cAccent.abgr(), 1.f);
+                    C2D_DrawImageAt(icShuffle.img, ix, 2.f, 0.5f, &t, 1.f, 1.f);
+                } else {
+                    drawRoundRect(ix, 2.f, 0.4f, 24.f, 10.f, 3.f, cAccent.abgr());
+                    C2D_Text tx; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&tx, textBuf, "SHF"); C2D_TextOptimize(&tx);
+                    C2D_DrawText(&tx, C2D_WithColor, ix+3.f, 2.f, 0.5f, 0.38f,0.38f, 0xFF101018);
+                }
+                ix += 28.f;
+            }
+            if (pl.repeat() != Playlist::Repeat::Off) {
+                bool isOne = (pl.repeat() == Playlist::Repeat::One);
+                const LoadedImage& rpIc = isOne ? icRepeatOne : icRepeatAll;
+                if (rpIc.ok) {
+                    C2D_ImageTint t; C2D_PlainImageTint(&t, cBar.abgr(), 1.f);
+                    C2D_DrawImageAt(rpIc.img, ix, 2.f, 0.5f, &t, 1.f, 1.f);
+                } else {
+                    drawRoundRect(ix, 2.f, 0.4f, 24.f, 10.f, 3.f, cBar.abgr());
+                    C2D_Text tx; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&tx, textBuf, isOne ? "LP1" : "LP"); C2D_TextOptimize(&tx);
+                    C2D_DrawText(&tx, C2D_WithColor, ix+3.f, 2.f, 0.5f, 0.38f,0.38f, 0xFF101018);
+                }
+            }
+        }
+
+        // Derecha: hora — fecha — icono bateria — porcentaje (de izq a der)
+        // Se dibuja de derecha a izquierda: porcentaje primero, hora al final.
+        {
+            float rx = 396.f;
+
+            // Porcentaje de bateria (extremo derecho)
+            char battPct[8]; snprintf(battPct, sizeof(battPct), "%d%%", (int)battLevel * 20);
+            C2D_Text tbp; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tbp, textBuf, battPct); C2D_TextOptimize(&tbp);
+            float bpw,bph; C2D_TextGetDimensions(&tbp,0.38f,0.38f,&bpw,&bph);
+            C2D_DrawText(&tbp, C2D_WithColor, rx-bpw, 2.f, 0.5f, 0.38f,0.38f, cDim.abgr());
+            rx -= bpw + 3.f;
+
+            // Icono de bateria: nivel + rayo superpuesto si esta cargando
+            int bi = battLevel > 0 ? battLevel - 1 : 0;  // 0-4 = niveles 1-5
+            if (icBatt[bi].ok) {
+                C2D_DrawImageAt(icBatt[bi].img, rx - 20.f, 2.f, 0.5f, nullptr, 1.f, 1.f);
+                if (battCharging && icBatt[5].ok)
+                    C2D_DrawImageAt(icBatt[5].img, rx - 20.f, 2.f, 0.51f, nullptr, 1.f, 1.f);
+            } else {
+                // fallback: solo texto si no hay icono
+                C2D_Text tb; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tb, textBuf, battCharging ? "CHG" : battPct);
+                C2D_TextOptimize(&tb);
+                float bw2,bh2; C2D_TextGetDimensions(&tb,0.38f,0.38f,&bw2,&bh2);
+                C2D_DrawText(&tb, C2D_WithColor, rx-bw2, 2.f, 0.5f, 0.38f,0.38f, cDim.abgr());
+            }
+            rx -= 20.f + 5.f;
+
+            // Fecha
+            C2D_Text td; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&td, textBuf, statusDateStr); C2D_TextOptimize(&td);
+            float dw,dh; C2D_TextGetDimensions(&td,0.38f,0.38f,&dw,&dh);
+            C2D_DrawText(&td, C2D_WithColor, rx-dw, 2.f, 0.5f, 0.38f,0.38f, cDim.abgr());
+            rx -= dw + 5.f;
+
+            // Hora
+            C2D_Text tt; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tt, textBuf, statusTimeStr); C2D_TextOptimize(&tt);
+            float tw,th; C2D_TextGetDimensions(&tt,0.40f,0.40f,&tw,&th);
+            C2D_DrawText(&tt, C2D_WithColor, rx-tw, 2.f, 0.5f, 0.40f,0.40f, cText.abgr());
+        }
+
+        // ---- Zona derecha: visualizador ----
+        for (int i = 0; i < NBARS; i++) {
+            float lvl    = playing ? audio.level() : 0.f;
+            float target = lvl * (0.55f + 0.45f*(0.5f+0.5f*sinf(barPhase[i])));
+            barVal[i]   += (target - barVal[i]) * 0.16f;
+            float h      = 4.f + clampf(barVal[i], 0.f, 1.f) * (VIS_H - 4.f);
+            float bx     = VIS_X0 + i*(VIS_BAR_W + VIS_BAR_GAP);
+            float by     = VIS_Y_BOT - h;
+            // Track (fondo de la barra)
+            C2D_DrawRectSolid(bx, VIS_Y_BOT - VIS_H, 0.3f, VIS_BAR_W, VIS_H, cSepLine);
+            // Barra activa
+            C2D_DrawRectSolid(bx, by, 0.5f, VIS_BAR_W, h, cAccent.abgr());
+        }
+
+        // ---- Info de cancion (alineada con el visualizador: VIS_X0/VIS_TOTAL_W) ----
+        // Fase 1: dibuja los valores (scrolleables, Z=0.5).
+        // Los anchos de etiqueta se guardan para usarlos en las fases siguientes.
+        float aLW = 0.f, aLH = 0.f;
+        float alLW = 0.f, alLH = 0.f;
+        if (haveMusic && pl.current()) {
+            const Track* cur = pl.current();
+
+            uiDrawMarquee(textBuf, cur->title,
+                          TEXT_X, SONG_TITLE_Y, TEXT_W, 0.58f,
+                          cText.abgr(), clock);
+
+            {
+                C2D_Text tmp;
+                uiParseText(&tmp, textBuf, "Artista: ");
+                C2D_TextGetDimensions(&tmp, 0.46f, 0.46f, &aLW, &aLH);
+                std::string aVal = cur->artist.empty() ? "\xe2\x80\x94" : cur->artist;
+                uiDrawMarquee(textBuf, aVal,
+                              TEXT_X + aLW, SONG_ARST_Y, TEXT_W - aLW,
+                              0.46f, cAccent.abgr(), clock);
+            }
+
+            {
+                C2D_Text tmp;
+                uiParseText(&tmp, textBuf, "Album: ");
+                C2D_TextGetDimensions(&tmp, 0.43f, 0.43f, &alLW, &alLH);
+                std::string alVal = cur->album.empty() ? "\xe2\x80\x94" : cur->album;
+                uiDrawMarquee(textBuf, alVal,
+                              TEXT_X + alLW, SONG_ALBUM_Y, TEXT_W - alLW,
+                              0.43f, cDim.abgr(), clock);
+            }
+
+            // Fase 2: fondo solido sobre la zona de cada etiqueta (Z=0.52 > 0.5).
+            C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ARST_Y  - 1.f, 0.52f,
+                              aLW,  aLH  + 2.f, cBgTop.abgr());
+            C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ALBUM_Y - 1.f, 0.52f,
+                              alLW, alLH + 2.f, cBgTop.abgr());
+        } else {
+            C2D_Text tx; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tx, textBuf, "Sin musica"); C2D_TextOptimize(&tx);
+            C2D_DrawText(&tx, C2D_WithColor, TEXT_X, SONG_TITLE_Y, 0.5f,
+                         0.55f, 0.55f, cDim.abgr());
+        }
+
+        // Fase 3: mascaras globales de overflow (Z=0.55).
+        C2D_DrawRectSolid(0, TOP_CONTENT_Y, 0.55f,
+                          VIS_X0, TOP_CONTENT_H, cBgTop.abgr());
+        C2D_DrawRectSolid(VIS_X0 + VIS_TOTAL_W, TOP_CONTENT_Y, 0.55f,
+                          400.f - VIS_X0 - VIS_TOTAL_W, TOP_CONTENT_H, cBgTop.abgr());
+
+        // Fase 4: caratula (Z=0.58) y separador (Z=0.60).
+        {
+            const LoadedImage& coverToShow = currentCover.ok ? currentCover : defaultCoverImg;
+            uiDrawGridTile(coverToShow, ART_X, ART_Y, 0.58f, ART_S, ART_RADIUS, 0xFF30303E, 5.f, 1.f);
+        }
+        C2D_DrawRectSolid(ART_ZONE_W, TOP_CONTENT_Y, 0.60f, 2.f,
+                          TOP_CONTENT_H, cSepLine);
+
+        // Fase 5: etiquetas estaticas al final con Z maximo (0.62).
+        // Al dibujarse despues de todo lo anterior, siempre quedan por encima.
+        if (haveMusic && pl.current()) {
+            C2D_Text lTx;
+            uiParseText(&lTx, textBuf, "Artista: ");
+            C2D_DrawText(&lTx, C2D_WithColor,
+                         uiSnapCoord(TEXT_X), uiSnapCoord(SONG_ARST_Y),
+                         0.62f, 0.46f, 0.46f, cAccent.abgr());
+            uiParseText(&lTx, textBuf, "Album: ");
+            C2D_DrawText(&lTx, C2D_WithColor,
+                         uiSnapCoord(TEXT_X), uiSnapCoord(SONG_ALBUM_Y),
+                         0.62f, 0.43f, 0.43f, cDim.abgr());
+        }
+
+        // ---- Barra de progreso (pantalla superior, decorativa) ----
+        {
+            float showPos = draggingBar ? dragFrac*trackLen : trackPos;
+            float frac    = clampf(trackPos/trackLen, 0.f, 1.f);
+            if (draggingBar) frac = dragFrac;
+            char tl[12], tr[12];
+            fmtTime(tl, sizeof(tl), (int)showPos);
+            fmtTime(tr, sizeof(tr), (int)trackLen);
+
+            // Tiempo izquierda
+            C2D_Text tx; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tx, textBuf, tl); C2D_TextOptimize(&tx);
+            C2D_DrawText(&tx, C2D_WithColor, 4.f, TOP_PROG_Y+4.f, 0.5f,
+                         0.42f,0.42f, cDim.abgr());
+            // Track de barra (con extremos redondeados)
+            drawRoundRect(TOP_PB_X, TOP_PB_Y, 0.4f, TOP_PB_W, 4.f, 2.f, cSepLine);
+            // Relleno (solo si hay progreso)
+            if (frac > 0.01f)
+                drawRoundRect(TOP_PB_X, TOP_PB_Y, 0.5f, TOP_PB_W*frac, 4.f, 2.f, cBar.abgr());
+            // Tiempo derecha
+            C2D_Text tx2; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tx2, textBuf, tr); C2D_TextOptimize(&tx2);
+            float trw,trh; C2D_TextGetDimensions(&tx2,0.42f,0.42f,&trw,&trh);
+            C2D_DrawText(&tx2, C2D_WithColor, 400.f-trw-4.f, TOP_PROG_Y+4.f, 0.5f,
+                         0.42f,0.42f, cDim.abgr());
+        }
+
+        // ================================================================
+        // DIBUJO - PANTALLA INFERIOR
+        // ================================================================
+        C2D_TargetClear(bot, cBgBot.abgr());
+        C2D_SceneBegin(bot);
+
+        // ---- Header de la pantalla inferior ----
+        {
+            C2D_DrawRectSolid(0, 0, 0.2f, 320.f, HEADER_H, cPanelBg);
+            C2D_DrawRectSolid(0, HEADER_H-1.f, 0.25f, 320.f, 1.f, cSepLine);
+
+            // Seccion izquierda: etiqueta "Playlists"
+            if (plColW > 20.f) {
+                uiDrawTextEllipsis(textBuf, "Playlists", 4.f, 2.f,
+                                   plColW - PL_SB_W - 6.f, 0.38f, cDim.abgr());
+            }
+
+            // Seccion derecha: nombre playlist activa + conteo + boton jump
+            float sepX = plColW + (plColW > 1.f ? SEP_COL_W : 0.f);
+            float hdrTextX = sepX + 4.f;
+            float hdrTextW = JUMP_X - hdrTextX - 4.f;
+            if (haveMusic && activePlIdx >= 0) {
+                const PlaylistEntry* ape = catalog.at(activePlIdx);
+                if (ape) {
+                    char hdrInfo[64];
+                    snprintf(hdrInfo, sizeof(hdrInfo), "%s  (%d)", ape->folder.c_str(), ape->trackCount);
+                    uiDrawTextEllipsis(textBuf, hdrInfo, hdrTextX, 2.f,
+                                       hdrTextW, 0.38f, cText.abgr());
+                }
+            }
+
+            // Boton jump en el header
+            bool jumpHit = (tzActive == TZone::Jump);
+            drawRoundRect(JUMP_X, JUMP_Y, 0.3f, JUMP_W, JUMP_H, 3.f,
+                          jumpHit ? cAccent.abgr() : 0xFF252535);
+            C2D_Text jt; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&jt, textBuf, ">|"); C2D_TextOptimize(&jt);
+            float jw,jh; C2D_TextGetDimensions(&jt,0.34f,0.34f,&jw,&jh);
+            C2D_DrawText(&jt, C2D_WithColor,
+                         JUMP_X+(JUMP_W-jw)*0.5f, JUMP_Y+(JUMP_H-jh)*0.5f, 0.4f,
+                         0.34f, 0.34f, jumpHit ? 0xFF101018 : cText.abgr());
+        }
+
+        // Separador encima del seek bar
+        C2D_DrawRectSolid(0, LIST_Y0 + LIST_H, 0.3f, 320.f, 1.f, cSepLine);
+        // Fondo del area de seek
+        C2D_DrawRectSolid(0, SEEK_ZONE_Y, 0.1f, 320.f, SEEK_ZONE_H, cPanelBg);
+        // Separador encima de controles
+        C2D_DrawRectSolid(0, CTRL_ZONE_Y-1.f, 0.3f, 320.f, 1.f, cSepLine);
+        // Fondo de controles
+        C2D_DrawRectSolid(0, CTRL_ZONE_Y, 0.1f, 320.f, CTRL_H+4.f, cPanelBg);
+
+        // ---- Columna de playlists (animada) ----
+        if (plColW > 4.f) {
+            C2D_DrawRectSolid(0, LIST_Y0, 0.15f, plColW, LIST_H, cPanelBg);
+
+            float listH = LIST_H;
+            int plTotal = (int)catalog.size();
+
+            // Scrollbar de playlists
+            float plSBX = plColW - PL_SB_W;
+            drawScrollbar(plSBX, LIST_Y0, 0.45f, PL_SB_W, listH,
+                          plScrollF, plTotal, LIST_MAX_LINES,
+                          cSepLine, cAccent.abgr());
+
+            for (int row = 0; row < LIST_MAX_LINES; ++row) {
+                int idx = plScroll + row;
+                if (idx >= plTotal) break;
+                const PlaylistEntry* pe = catalog.at(idx);
+                if (!pe) break;
+                bool isActive = (idx == activePlIdx);
+                float ly = LIST_Y0 + row * LIST_LINE_H;
+
+                // Fondo de fila activa
+                if (isActive)
+                    drawRoundRect(1.f, ly+1.f, 0.3f,
+                                  plColW - PL_SB_W - 3.f, LIST_LINE_H - 2.f,
+                                  3.f, cRowHlPl);
+
+                const float iconSlot = 14.f * plIconT;
+                const float iconX = 2.f;
+                const float iconY = ly + (LIST_LINE_H - 14.f) * 0.5f;
+                if (plIconT > 0.05f) {
+                    const LoadedImage& iconImg = pe->hasIcon() ? pe->icon : defaultPlaylistImg;
+                    if (iconImg.ok) {
+                        float iconS = 14.f * plIconT;
+                        float sx = iconS / iconImg.img.subtex->width;
+                        float sy = iconS / iconImg.img.subtex->height;
+                        C2D_DrawImageAt(iconImg.img, iconX, iconY, 0.5f, nullptr, sx, sy);
+                    } else {
+                        drawRoundRect(iconX, iconY, 0.5f, 14.f * plIconT, 14.f * plIconT,
+                                      2.f, cSepLine);
+                    }
+                }
+
+                float nameX = iconX + iconSlot + (iconSlot > 0.5f ? 4.f : 0.f);
+                float nameW = plSBX - nameX - 4.f;
+                if (nameW < 8.f) nameW = 8.f;
+                uiDrawTextEllipsis(textBuf, pe->folder, nameX, ly + 3.f, nameW, 0.40f,
+                                   isActive ? cAccent.abgr() : cText.abgr());
+
+                // Numero de canciones (solo si hay ancho suficiente)
+                if (plColW > 58.f) {
+                    char cnt[6]; snprintf(cnt, sizeof(cnt), "%d", pe->trackCount);
+                    C2D_Text cx2; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&cx2, textBuf, cnt); C2D_TextOptimize(&cx2);
+                    float cw,ch2; C2D_TextGetDimensions(&cx2,0.36f,0.36f,&cw,&ch2);
+                    C2D_DrawText(&cx2, C2D_WithColor, plSBX - cw - 2.f, ly+6.f, 0.5f,
+                                 0.36f, 0.36f, cDim.abgr());
+                }
+            }
+        }
+
+        // Separador vertical entre columnas
+        if (plColW > 1.f) {
+            float sx = plColW;
+            C2D_DrawRectSolid(sx, LIST_Y0, 0.4f, SEP_COL_W, LIST_H, cSepLine);
+        }
+
+        // ---- Columna de canciones ----
+        {
+            float listH   = LIST_H;
+            int songTotal = (int)pl.size();
+
+            // Scrollbar
+            drawScrollbar(SONG_SB_X, LIST_Y0, 0.45f, SONG_SB_W, listH,
+                          songScrollF, songTotal, LIST_MAX_LINES,
+                          cSepLine, cAccent.abgr());
+
+            // Ancho util: numero/icono | titulo | duracion | scrollbar
+            const float numX  = songX + 2.f;
+            const float durX  = SONG_SB_X - 42.f;
+            const float titleX = numX + NUM_W + 5.f;
+            const float titleW = durX - titleX - 4.f;
+
+            for (int row = 0; row < LIST_MAX_LINES; ++row) {
+                int idx = songScroll + row;
+                if (idx >= songTotal) break;
+                const Track* t = pl.trackAtOrder((size_t)idx);
+                if (!t) break;
+                bool isCur = (idx == curSong);
+                float ly = LIST_Y0 + row * LIST_LINE_H;
+
+                // Fondo de fila activa
+                if (isCur)
+                    drawRoundRect(songX+1.f, ly+1.f, 0.3f,
+                                  SONG_SB_X - songX - 3.f, LIST_LINE_H-2.f,
+                                  3.f, cRowHlSong);
+
+                // Numero o icono play
+                if (isCur && playing) {
+                    if (icPlaySmall.ok && icPlaySmall.img.subtex) {
+                        float iconS = fminf(14.f, (float)icPlaySmall.img.subtex->width);
+                        float sx2 = iconS / icPlaySmall.img.subtex->width;
+                        float sy2 = iconS / icPlaySmall.img.subtex->height;
+                        float ix2 = numX + (NUM_W - iconS) * 0.5f;
+                        float iy2 = ly + (LIST_LINE_H - iconS) * 0.5f;
+                        C2D_ImageTint tint; C2D_PlainImageTint(&tint, cAccent.abgr(), 1.f);
+                        C2D_DrawImageAt(icPlaySmall.img, ix2, iy2, 0.5f, &tint, sx2, sy2);
+                    } else {
+                        // Triangulo de play procedural
+                        float cx2 = numX + NUM_W * 0.5f - 1.f;
+                        float cy2 = ly + LIST_LINE_H * 0.5f;
+                        C2D_DrawTriangle(cx2-4.f, cy2-5.f, cAccent.abgr(),
+                                         cx2-4.f, cy2+5.f, cAccent.abgr(),
+                                         cx2+5.f, cy2,     cAccent.abgr(), 0.5f);
+                    }
+                } else {
+                    char numBuf[12]; snprintf(numBuf, sizeof(numBuf), "%d", idx + 1);
+                    C2D_Text nt; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&nt, textBuf, numBuf); C2D_TextOptimize(&nt);
+                    float nw, nh; C2D_TextGetDimensions(&nt, 0.44f, 0.44f, &nw, &nh);
+                    C2D_DrawText(&nt, C2D_WithColor,
+                                 uiSnapCoord(numX + NUM_W - nw - 1.f),
+                                 uiSnapCoord(ly + (LIST_LINE_H - nh) * 0.5f),
+                                 0.5f, 0.44f, 0.44f,
+                                 isCur ? cAccent.abgr() : cDim.abgr());
+                }
+
+                uiDrawTextEllipsis(textBuf, t->title, titleX, ly + 3.f, titleW, 0.42f,
+                                   isCur ? cAccent.abgr() : cText.abgr());
+
+                // Duracion (mismo tamano que titulo)
+                char dur[12];
+                int durSec = t->durationSec;
+                if (durSec <= 0 && isCur && audioOk)
+                    durSec = (int)audio.durationSeconds();
+                fmtTime(dur, sizeof(dur), durSec);
+                C2D_Text dx;
+                if (uiParseText(&dx, textBuf, dur)) {
+                    float dw = 0.f, dh = 0.f;
+                    C2D_TextGetDimensions(&dx, 0.42f, 0.42f, &dw, &dh);
+                    C2D_DrawText(&dx, C2D_WithColor,
+                                 uiSnapCoord(SONG_SB_X - dw - 2.f),
+                                 uiSnapCoord(ly + (LIST_LINE_H - dh) * 0.5f),
+                                 0.5f, 0.42f, 0.42f,
+                                 isCur ? cDim.abgr() : 0xFF525260);
+                }
+            }
+
+            if (songTotal == 0) {
+                C2D_Text tx; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tx, textBuf, "Lista vacia"); C2D_TextOptimize(&tx);
+                C2D_DrawText(&tx, C2D_WithColor, songX+8.f, LIST_Y0 + LIST_H*0.5f - 8.f, 0.5f,
+                             0.45f,0.45f, cDim.abgr());
+            }
+        }
+
+        // ---- Seek bar (interactiva) ----
+        {
+            float frac = draggingBar ? dragFrac : clampf(trackPos/trackLen,0.f,1.f);
+            float showPos = draggingBar ? dragFrac*trackLen : trackPos;
+            char tl[12], tr[12];
+            fmtTime(tl, sizeof(tl), (int)showPos);
+            fmtTime(tr, sizeof(tr), (int)trackLen);
+
+            // Tiempo izquierda
+            C2D_Text tx; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tx, textBuf, tl); C2D_TextOptimize(&tx);
+            C2D_DrawText(&tx, C2D_WithColor, 4.f, SEEK_ZONE_Y+4.f, 0.5f,
+                         0.42f, 0.42f, cDim.abgr());
+            // Track (con extremos redondeados)
+            drawRoundRect(SEEK_X, SEEK_Y, 0.4f, SEEK_W, 4.f, 2.f, cSepLine);
+            // Relleno
+            if (frac > 0.01f)
+                drawRoundRect(SEEK_X, SEEK_Y, 0.5f, SEEK_W*frac, 4.f, 2.f, cBar.abgr());
+            // Thumb interactivo
+            C2D_DrawCircleSolid(SEEK_X + SEEK_W*frac, SEEK_Y+2.f, 0.6f,
+                                draggingBar ? 7.f : 5.f, cAccent.abgr());
+            // Tiempo derecha
+            C2D_Text tx2; C2D_TextBufClear(textBuf);
+            C2D_TextParse(&tx2, textBuf, tr); C2D_TextOptimize(&tx2);
+            C2D_DrawText(&tx2, C2D_WithColor, SEEK_X+SEEK_W+4.f, SEEK_ZONE_Y+4.f, 0.5f,
+                         0.42f, 0.42f, cDim.abgr());
+
+        }
+
+        // ---- Controles: contenido + PNG encima ----
+        {
+            bool active[5] = {
+                shuffle, false, playing, false,
+                pl.repeat() != Playlist::Repeat::Off
+            };
+            // 1. Borde + relleno de cada boton (z=0.45)
+            for (int i = 0; i < 5; ++i) {
+                bool isPress = (tzActive == TZone::Ctrl && tzTapBtn == i);
+                u32 fill   = isPress ? kColPres : (active[i] ? kColOn : kColOff);
+                u32 border = (isPress || active[i]) ? kBorderOn : kBorderOff;
+                drawRoundRectBorder(kBtnPX[i], CTRL_ZONE_Y + kBtnPY,
+                                    0.45f, kBtnPW, kBtnPH,
+                                    4.f, fill, border, 1.f);
+            }
+
+            // 2. PNG encima de todo (z=0.55), sin escalar, sin flip
+            if (btnBar.ok)
+                C2D_DrawImageAt(btnBar.img, 0.f, CTRL_ZONE_Y, 0.55f, nullptr, 1.f, 1.f);
+        }
+
+        C3D_FrameEnd(0);
+    }
+
+    // -- Limpieza --
+    g_coverJob.running.store(false);
+    g_durJob.running.store(false);
+    if (coverThread) { threadJoin(coverThread, U64_MAX); threadFree(coverThread); }
+    if (durationThread) { threadJoin(durationThread, U64_MAX); threadFree(durationThread); }
+
+    btnBar.free();
+    for (int i = 0; i < 6; ++i) icBatt[i].free();
+    icShuffle.free();
+    icRepeatAll.free();
+    icRepeatOne.free();
+    defaultCoverImg.free();
+    defaultPlaylistImg.free();
+    icPlaySmall.free();
+    currentCover.free();
+    catalog.clear();
+    audio.exit();
+    mpg123_exit();
+    ptmuExit();
+    aptSetSleepAllowed(true);
+    C2D_TextBufDelete(textBuf);
+    C2D_Fini();
+    C3D_Fini();
+    gfxExit();
+    romfsExit();
+    return 0;
+}

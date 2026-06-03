@@ -365,7 +365,7 @@ int main() {
     // -- Colores de la UI (claves nuevas en theme.cfg, con defaults acordes) --
     u32 cPanelBg   = theme.getColor("color.panel",     Color(17,17,32)).abgr();
     u32 cSepLine   = theme.getColor("color.separator", Color(37,37,58)).abgr();
-    u32 cRowHlSong = theme.getColor("color.row_active",Color(21,32,48)).abgr();
+    u32 cRowHlSong = theme.getColor("color.row_active",Color(45,45,60)).abgr();
     u32 cRowHlPl   = cRowHlSong;
     u32 cBtnNormal = theme.getColor("color.button",    Color(32,32,54)).abgr();
     u32 cBtnActive = cAccent.abgr();
@@ -380,7 +380,7 @@ int main() {
         cBar       = theme.getColor("color.progress",   Color(90,200,170));
         cPanelBg   = theme.getColor("color.panel",      Color(17,17,32)).abgr();
         cSepLine   = theme.getColor("color.separator",  Color(37,37,58)).abgr();
-        cRowHlSong = theme.getColor("color.row_active", Color(21,32,48)).abgr();
+        cRowHlSong = theme.getColor("color.row_active", Color(45,45,60)).abgr();
         cRowHlPl   = cRowHlSong;
         cBtnNormal = theme.getColor("color.button",     Color(32,32,54)).abgr();
         cBtnActive = cAccent.abgr();
@@ -437,10 +437,6 @@ int main() {
     const float SONG_ARST_Y  = TOP_CONTENT_Y + 126.f;
     const float SONG_ALBUM_Y = TOP_CONTENT_Y + 141.f;
 
-    // Barra de progreso (pantalla superior, solo decorativa - sin thumb)
-    const float TOP_PB_X   = 36.f;
-    const float TOP_PB_W   = 326.f;  // 36+326 = 362
-    const float TOP_PB_Y   = TOP_PROG_Y + 7.f;
 
     // -----------------------------------------------------------------------
     // Constantes de layout - PANTALLA INFERIOR (320x240)
@@ -491,8 +487,6 @@ int main() {
     // Columna derecha: siempre termina en x=319
     const float SONG_SB_W   = 5.f;
     const float SONG_SB_X   = 314.f;  // fijo en el borde derecho
-    const float SONG_X_W    = 14.f;   // ancho del boton X por cancion
-    const float SONG_X_X    = SONG_SB_X - SONG_X_W - 1.f; // 299
 
     // Selector (pantalla superior — grid de playlists con scroll)
     const int   SEL_COLS         = 3;
@@ -504,7 +498,6 @@ int main() {
 
     // Panel inferior del selector: 0=menu, 1=atajos, 2=acerca de
     int selBotView = 0;
-    int selBotBtn  = 0;   // boton resaltado en view 0 (navegacion por D-pad)
 
     // -----------------------------------------------------------------------
     // Estado de animacion / UI
@@ -512,7 +505,6 @@ int main() {
     bool  showPlCol   = true;
     float plColAnimF  = 1.f;   // 0=oculto, 1=visible
 
-    // Barra de progreso interactiva (pantalla inferior)
     bool  draggingBar = false;
     float dragFrac    = 0.f;
 
@@ -523,7 +515,6 @@ int main() {
     bool songMenuIsMove   = false;
     float songMenuPlScroll = 0.f;
     int  tzModalBtn  = -1;
-    bool tzTapXBtn   = false;
 
     // Operacion de archivo pendiente (se ejecuta tras C3D_FrameEnd con pantalla de carga)
     bool pendingIsDelete = false;
@@ -1310,7 +1301,7 @@ int main() {
         // -- Gesto: inicio --
         if (touchJustPressed) {
             int tx=(int)touch.px, ty=(int)touch.py;
-            tzModalBtn=-1; tzTapXBtn=false;
+            tzModalBtn=-1;
 
             // Si el modal esta abierto, interceptar el toque
             if (songMenuState != SongMenuState::None) {
@@ -1367,7 +1358,6 @@ int main() {
                 int row=(int)((ty - (int)LIST_Y0)/LIST_LINE_H);
                 if (row>=0 && row<LIST_MAX_LINES) {
                     tzTapRow=row;
-                    if (tx >= (int)SONG_X_X) tzTapXBtn = true;
                 }
             } else if (z == TZone::PlSB) {
                 plScrollV=0.f;
@@ -1493,11 +1483,7 @@ int main() {
                     int idx=(int)songScrollF+tzTapRow;
                     if (idx>=0 && idx<(int)pl.size()) {
                         songCursor = idx; playerFocus = 1;
-                        if (tzTapXBtn) {
-                            songMenuTrackIdx = idx;
-                            songMenuState    = SongMenuState::Main;
-                            songMenuCursor   = 0;
-                        } else {
+                        {
                             const Track* t=pl.jumpToOrder((size_t)idx);
                             if (t&&audioOk) { audio.play(t->path); refreshCover(); }
                         }
@@ -1558,8 +1544,9 @@ int main() {
         C2D_TargetClear(top, cBgTop.abgr());
         C2D_SceneBegin(top);
 
-        // Fondo del area de progreso (strip inferior — un punto mas oscuro que el fondo)
+        // Strip inferior: fondo + atajos de teclado como texto informativo
         C2D_DrawRectSolid(0, TOP_PROG_Y, 0.1f, 400.f, TOP_PROG_H, cPanelBg);
+        C2D_DrawRectSolid(0, TOP_PROG_Y, 0.15f, 400.f, 1.f, cSepLine);
 
         // ---- Barra de estado (y=0..14) ----
         C2D_DrawRectSolid(0, 0, 0.2f, 400.f, TOP_STATUS_H-1.f, cPanelBg);
@@ -1724,31 +1711,73 @@ int main() {
                          0.62f, 0.43f, 0.43f, cDim.abgr());
         }
 
-        // ---- Barra de progreso (pantalla superior, decorativa) ----
+        // ---- Barra de progreso en zona derecha, debajo del album ----
+        // Se dibuja al final (z alto) para quedar sobre cualquier texto desbordado.
         {
-            float showPos = draggingBar ? dragFrac*trackLen : trackPos;
             float frac    = clampf(trackPos/trackLen, 0.f, 1.f);
-            if (draggingBar) frac = dragFrac;
             char tl[12], tr[12];
-            fmtTime(tl, sizeof(tl), (int)showPos);
+            fmtTime(tl, sizeof(tl), (int)trackPos);
             fmtTime(tr, sizeof(tr), (int)trackLen);
 
-            // Tiempo izquierda
+            const float pbX     = TEXT_X;
+            const float pbW     = TEXT_W;
+            const float timeY   = SONG_ALBUM_Y + 16.f;  // justo debajo del texto de album
+            const float barY    = timeY + 11.f;
+
             C2D_Text tx; C2D_TextBufClear(textBuf);
             C2D_TextParse(&tx, textBuf, tl); C2D_TextOptimize(&tx);
-            C2D_DrawText(&tx, C2D_WithColor, 4.f, TOP_PROG_Y+4.f, 0.5f,
-                         0.42f,0.42f, cDim.abgr());
-            // Track de barra (con extremos redondeados)
-            drawRoundRect(TOP_PB_X, TOP_PB_Y, 0.4f, TOP_PB_W, 4.f, 2.f, cSepLine);
-            // Relleno (solo si hay progreso)
-            if (frac > 0.01f)
-                drawRoundRect(TOP_PB_X, TOP_PB_Y, 0.5f, TOP_PB_W*frac, 4.f, 2.f, cBar.abgr());
-            // Tiempo derecha
+            C2D_DrawText(&tx, C2D_WithColor, uiSnapCoord(pbX), uiSnapCoord(timeY),
+                         0.63f, 0.38f, 0.38f, cDim.abgr());
+
             C2D_Text tx2; C2D_TextBufClear(textBuf);
             C2D_TextParse(&tx2, textBuf, tr); C2D_TextOptimize(&tx2);
-            float trw,trh; C2D_TextGetDimensions(&tx2,0.42f,0.42f,&trw,&trh);
-            C2D_DrawText(&tx2, C2D_WithColor, 400.f-trw-4.f, TOP_PROG_Y+4.f, 0.5f,
-                         0.42f,0.42f, cDim.abgr());
+            float trw, trh; C2D_TextGetDimensions(&tx2, 0.38f, 0.38f, &trw, &trh);
+            C2D_DrawText(&tx2, C2D_WithColor, uiSnapCoord(pbX + pbW - trw), uiSnapCoord(timeY),
+                         0.63f, 0.38f, 0.38f, cDim.abgr());
+
+            drawRoundRect(pbX, barY, 0.64f, pbW, 4.f, 2.f, cSepLine);
+            if (frac > 0.01f)
+                drawRoundRect(pbX, barY, 0.65f, pbW * frac, 4.f, 2.f, cBar.abgr());
+        }
+
+        // ---- Atajos en el strip inferior: combos en cAccent, texto en cDim ----
+        {
+            const float sc  = 0.40f;
+            const float sy  = TOP_PROG_Y + (TOP_PROG_H - 10.f) * 0.5f;
+            const float z2  = 0.5f;
+
+            struct { const char* combo; const char* label; } items[3] = {
+                { "Y+^",  " Me gusta  |  " },
+                { "X",    " opciones cancion  |  " },
+                { "Y+v",  " ocultar Playlists" },
+            };
+
+            // Calcular ancho total para centrar el bloque
+            float totalW = 0.f;
+            for (auto& it : items) {
+                C2D_Text tc, tl2;
+                C2D_TextBufClear(textBuf); C2D_TextParse(&tc, textBuf, it.combo);
+                float cw,ch; C2D_TextGetDimensions(&tc, sc, sc, &cw, &ch); totalW += cw;
+                C2D_TextBufClear(textBuf); C2D_TextParse(&tl2, textBuf, it.label);
+                float lw,lh; C2D_TextGetDimensions(&tl2, sc, sc, &lw, &lh); totalW += lw;
+            }
+            float cx = (400.f - totalW) * 0.5f;
+
+            for (auto& it : items) {
+                C2D_Text tc; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tc, textBuf, it.combo); C2D_TextOptimize(&tc);
+                float cw, ch; C2D_TextGetDimensions(&tc, sc, sc, &cw, &ch);
+                C2D_DrawText(&tc, C2D_WithColor, uiSnapCoord(cx), uiSnapCoord(sy),
+                             z2, sc, sc, cAccent.abgr());
+                cx += cw;
+
+                C2D_Text tl2; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&tl2, textBuf, it.label); C2D_TextOptimize(&tl2);
+                float lw, lh; C2D_TextGetDimensions(&tl2, sc, sc, &lw, &lh);
+                C2D_DrawText(&tl2, C2D_WithColor, uiSnapCoord(cx), uiSnapCoord(sy),
+                             z2, sc, sc, cDim.abgr());
+                cx += lw;
+            }
         }
 
         // ================================================================
@@ -1874,8 +1903,8 @@ int main() {
                 const std::string& displayName = pe->isFavorites ? std::string("Favoritos")
                                                                   : pe->folder;
                 u32 nameCol = pe->isFavorites
-                    ? (isActive ? cAccent.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF))
-                    : (isActive ? cAccent.abgr() : cText.abgr());
+                    ? (isActive ? cText.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF))
+                    : cText.abgr();
                 uiDrawTextEllipsis(textBuf, displayName, nameX, ly + 3.f, nameW, 0.40f, nameCol);
 
                 // Numero de canciones (solo si hay ancho suficiente)
@@ -1906,9 +1935,9 @@ int main() {
                           songScrollF, songTotal, LIST_MAX_LINES,
                           cSepLine, cAccent.abgr());
 
-            // Ancho util: numero/icono | titulo | duracion | X | scrollbar
+            // Ancho util: numero/icono | titulo | duracion | scrollbar
             const float numX   = songX + 2.f;
-            const float durX   = SONG_X_X - 2.f;
+            const float durX   = SONG_SB_X - 2.f;
             const float titleX = numX + NUM_W + 5.f;
             const float titleW = durX - titleX - 36.f; // 36 ≈ ancho max de duracion
 
@@ -1924,12 +1953,12 @@ int main() {
                 // Fondo de fila activa (cancion sonando)
                 if (isCur)
                     drawRoundRect(songX+1.f, ly+1.f, 0.3f,
-                                  SONG_X_X - songX - 2.f, LIST_LINE_H-2.f,
+                                  SONG_SB_X - songX - 2.f, LIST_LINE_H-2.f,
                                   3.f, cRowHlSong);
                 // Borde de cursor de navegacion
                 if (isCursor)
                     drawRoundRectBorder(songX+1.f, ly+1.f, 0.35f,
-                                        SONG_X_X - songX - 2.f, LIST_LINE_H-2.f,
+                                        SONG_SB_X - songX - 2.f, LIST_LINE_H-2.f,
                                         3.f, 0x00000000, cAccent.abgr(), 1.f);
 
                 // Indicador de like: barra vertical delgada en el borde izquierdo de la fila
@@ -1973,7 +2002,7 @@ int main() {
                 }
 
                 uiDrawTextEllipsis(textBuf, t->title, titleX, ly + 3.f, titleW, 0.42f,
-                                   isCur ? cAccent.abgr() : cText.abgr());
+                                   cText.abgr());
 
                 // Duracion (mismo tamano que titulo)
                 char dur[12];
@@ -1986,31 +2015,12 @@ int main() {
                     float dw = 0.f, dh = 0.f;
                     C2D_TextGetDimensions(&dx, 0.42f, 0.42f, &dw, &dh);
                     C2D_DrawText(&dx, C2D_WithColor,
-                                 uiSnapCoord(SONG_X_X - dw - 3.f),
+                                 uiSnapCoord(SONG_SB_X - dw - 3.f),
                                  uiSnapCoord(ly + (LIST_LINE_H - dh) * 0.5f),
                                  0.5f, 0.42f, 0.42f,
                                  isCur ? cDim.abgr() : 0xFF525260);
                 }
 
-                // Boton X
-                {
-                    float bx = SONG_X_X + 1.f;
-                    float bh = LIST_LINE_H - 4.f;
-                    float by = ly + 2.f;
-                    bool xHit = (songMenuState == SongMenuState::None &&
-                                 tzActive == TZone::SongList && tzTapXBtn &&
-                                 (int)songScrollF + tzTapRow == idx);
-                    u32 xFill = xHit ? C2D_Color32(0x80,0x30,0x30,0xFF)
-                                     : C2D_Color32(0x3A,0x30,0x30,0xFF);
-                    drawRoundRect(bx, by, 0.45f, SONG_X_W - 2.f, bh, 3.f, xFill);
-                    C2D_Text xt; C2D_TextBufClear(textBuf);
-                    C2D_TextParse(&xt, textBuf, "x"); C2D_TextOptimize(&xt);
-                    float xw, xhh; C2D_TextGetDimensions(&xt, 0.44f, 0.44f, &xw, &xhh);
-                    C2D_DrawText(&xt, C2D_WithColor,
-                                 uiSnapCoord(bx + (SONG_X_W - 2.f - xw) * 0.5f),
-                                 uiSnapCoord(by + (bh - xhh) * 0.5f),
-                                 0.5f, 0.44f, 0.44f, C2D_Color32(0xCC,0x55,0x55,0xFF));
-                }
             }
 
             if (songTotal == 0) {
@@ -2047,7 +2057,6 @@ int main() {
             C2D_TextParse(&tx2, textBuf, tr); C2D_TextOptimize(&tx2);
             C2D_DrawText(&tx2, C2D_WithColor, SEEK_X+SEEK_W+4.f, SEEK_ZONE_Y+4.f, 0.5f,
                          0.42f, 0.42f, cDim.abgr());
-
         }
 
         // ---- Controles: contenido + PNG encima ----

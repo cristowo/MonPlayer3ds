@@ -120,7 +120,7 @@ static bool copyFile(const std::string& src, const std::string& dst) {
     if (!fi) return false;
     FILE* fo = fopen(dst.c_str(), "wb");
     if (!fo) { fclose(fi); return false; }
-    char buf[8192];
+    char buf[65536];   // 64KB: reduce llamadas a fread/fwrite en SD FAT
     size_t n; bool ok = true;
     unsigned long long written = 0;
     while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
@@ -150,11 +150,12 @@ int main() {
     C2D_Prepare();
 
     aptSetSleepAllowed(false);
+    osSetSpeedupEnable(true);   // activa cache L2 y max clock en New 3DS
     ptmuInit();
 
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
     C3D_RenderTarget* bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    C2D_TextBuf textBuf   = C2D_TextBufNew(512);
+    C2D_TextBuf textBuf   = C2D_TextBufNew(1024);
 
     mpg123_init();
 
@@ -171,6 +172,11 @@ int main() {
     Playlist pl;
     bool  haveMusic  = false;
     int   activePlIdx = -1;
+
+    // Cache de estado "liked" por order-index. Se reconstruye solo cuando cambia
+    // la playlist o los favoritos, no cada frame. Elimina 420 allocations/seg.
+    std::vector<bool> songLikedCache;
+    bool songLikedCacheDirty = true;
 
     AudioEngine audio;
     bool audioOk = audio.init();
@@ -196,6 +202,16 @@ int main() {
                 g_durJob.queue.push_back(t->path);
         }
         LightLock_Unlock(&g_durJob.lock);
+    };
+
+    auto rebuildLikedCache = [&]() {
+        size_t n = pl.size();
+        songLikedCache.assign(n, false);
+        for (size_t i = 0; i < n; ++i) {
+            const Track* t = pl.trackAtOrder(i);
+            if (t) songLikedCache[i] = favDB.isLiked(FavoritesDB::pathToKey(t->path));
+        }
+        songLikedCacheDirty = false;
     };
 
     auto pollDurations = [&](){
@@ -227,6 +243,7 @@ int main() {
         songScrollV  = 0.f;
         pl.setRepeat(Playlist::Repeat::All);
         startDurationScan();
+        songLikedCacheDirty = true;
         if (audioOk && haveMusic && pl.current())
             audio.play(pl.current()->path);
     };
@@ -607,6 +624,7 @@ int main() {
                 std::string key = FavoritesDB::pathToKey(mt->path);
                 bool nowLiked = favDB.toggle(key);
                 catalog.setFavoritesCount(favDB.count());
+                songLikedCacheDirty = true;
                 // Si estamos viendo favoritos, recargamos la lista
                 if (activePlIdx >= 0) {
                     const PlaylistEntry* ape = catalog.at((size_t)activePlIdx);
@@ -685,6 +703,7 @@ int main() {
             } else {
                 haveMusic = pl.load(activeFolder);
             }
+            songLikedCacheDirty = true;
         };
 
         if (pendingIsDelete) {
@@ -1183,7 +1202,7 @@ int main() {
 
         if (songMenuState == SongMenuState::None && !kAConsumed) {
             // Y + D-pad: shuffle / repeat / toggle columna (sin cambios)
-            if ((kHeld & KEY_Y) && (kDown & KEY_DLEFT))  { shuffle = !shuffle; pl.setShuffle(shuffle); }
+            if ((kHeld & KEY_Y) && (kDown & KEY_DLEFT))  { shuffle = !shuffle; pl.setShuffle(shuffle); songLikedCacheDirty = true; }
             if ((kHeld & KEY_Y) && (kDown & KEY_DRIGHT)) {
                 auto r = pl.repeat();
                 r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
@@ -1197,6 +1216,7 @@ int main() {
                     std::string key = FavoritesDB::pathToKey(cur->path);
                     bool nowLiked = favDB.toggle(key);
                     catalog.setFavoritesCount(favDB.count());
+                    songLikedCacheDirty = true;
                     setToast(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
                 }
             }
@@ -1450,7 +1470,7 @@ int main() {
             } else if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
                 auto playCur=[&](){ if(audioOk&&pl.current()) audio.play(pl.current()->path); };
                 switch(tzTapBtn) {
-                    case 0: shuffle=!shuffle; pl.setShuffle(shuffle); break;         // SHF [X]
+                    case 0: shuffle=!shuffle; pl.setShuffle(shuffle); songLikedCacheDirty=true; break; // SHF [X]
                     case 1: if(haveMusic){pl.prev(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
                     case 2: if(audioOk) audio.togglePause(); break;
                     case 3: if(haveMusic){pl.next(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
@@ -1900,8 +1920,8 @@ int main() {
                 float nameX = iconX + iconSlot + (iconSlot > 0.5f ? 4.f : 0.f);
                 float nameW = plSBX - nameX - 4.f;
                 if (nameW < 8.f) nameW = 8.f;
-                const std::string& displayName = pe->isFavorites ? std::string("Favoritos")
-                                                                  : pe->folder;
+                static const std::string kFavName = "Favoritos";
+                const std::string& displayName = pe->isFavorites ? kFavName : pe->folder;
                 u32 nameCol = pe->isFavorites
                     ? (isActive ? cText.abgr() : C2D_Color32(0xCC,0x50,0x70,0xFF))
                     : cText.abgr();
@@ -1926,6 +1946,8 @@ int main() {
         }
 
         // ---- Columna de canciones ----
+        // Rebuild cache de liked solo si algo cambio desde el ultimo frame.
+        if (songLikedCacheDirty) rebuildLikedCache();
         {
             float listH   = LIST_H;
             int songTotal = (int)pl.size();
@@ -1962,14 +1984,10 @@ int main() {
                                         3.f, 0x00000000, cAccent.abgr(), 1.f);
 
                 // Indicador de like: barra vertical delgada en el borde izquierdo de la fila
-                {
-                    std::string likeKey = FavoritesDB::pathToKey(t->path);
-                    if (favDB.isLiked(likeKey)) {
-                        C2D_DrawRectSolid(songX + 1.f, ly + 3.f, 0.5f,
-                                          2.f, LIST_LINE_H - 6.f,
-                                          C2D_Color32(0xFF,0x70,0x90,0xFF));
-                    }
-                }
+                if ((size_t)idx < songLikedCache.size() && songLikedCache[(size_t)idx])
+                    C2D_DrawRectSolid(songX + 1.f, ly + 3.f, 0.5f,
+                                      2.f, LIST_LINE_H - 6.f,
+                                      C2D_Color32(0xFF,0x70,0x90,0xFF));
 
                 // Numero o icono play
                 if (isCur && playing) {

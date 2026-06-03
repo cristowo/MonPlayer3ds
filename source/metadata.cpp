@@ -279,7 +279,7 @@ static bool isMetaTextFrame(const uint8_t* id, int idLen) {
 }
 
 // Parser ID3v2 rapido: lee frames de texto del tag (sin mpg123_scan).
-static TrackMeta readId3MetaFast(const std::string& path) {
+TrackMeta readTrackMetaText(const std::string& path) {
     TrackMeta meta;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return meta;
@@ -447,7 +447,7 @@ int readTrackDurationSec(const std::string& path) {
 }
 
 TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
-    TrackMeta meta = readId3MetaFast(path);
+    TrackMeta meta = readTrackMetaText(path);
 
     int err = MPG123_OK;
     mpg123_handle* mh = mpg123_new(nullptr, &err);

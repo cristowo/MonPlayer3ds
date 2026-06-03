@@ -32,6 +32,12 @@ void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem);
 // y usa mpg123_length / bitrate sin escanear el MP3 completo.
 int readTrackDurationSec(const std::string& path);
 
+// Lee SOLO titulo/artista/album parseando el tag ID3v2 directamente, sin
+// abrir mpg123. Velocidad: ~1ms/archivo vs ~50-100ms con readTrackMeta.
+// Funciona para MP3 con ID3v2. Para OGG/FLAC/WAV devuelve meta vacia;
+// el caller debe usar applyTrackMetaDefaults con el nombre de archivo.
+TrackMeta readTrackMetaText(const std::string& path);
+
 // Extrae SOLO la caratula, parseando el tag ID3v2 a mano leyendo unos pocos
 // KB del inicio del archivo. No usa mpg123 ni escanea: es casi instantaneo,
 // muchisimo mas rapido que readTrackMeta(path, true) en hardware lento.

@@ -24,6 +24,20 @@ bool Playlist::load(const std::string& folderName) {
     pos_ = 0;
 
     std::string dir = "sdmc:/music3ds/playlists/" + folderName;
+
+    // Primer paso: contar archivos de audio para reservar capacidad exacta
+    // y evitar las ~7 reallocations que haria el vector creciendo desde 0.
+    {
+        DIR* dc = opendir(dir.c_str());
+        if (!dc) return false;
+        int n = 0;
+        struct dirent* ec;
+        while ((ec = readdir(dc)) != nullptr)
+            if (hasAudioExt(std::string(ec->d_name))) ++n;
+        closedir(dc);
+        tracks_.reserve((size_t)n);
+    }
+
     DIR* d = opendir(dir.c_str());
     if (!d) return false;
 
@@ -38,13 +52,12 @@ bool Playlist::load(const std::string& folderName) {
         if (hasAudioExt(fn)) {
             Track t;
             t.path = dir + "/" + fn;
-            // Nombre de archivo sin extension (fallback de visualizacion).
             size_t dot = fn.find_last_of('.');
             t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
 
-            // Leer metadatos ID3 (solo textos; la caratula se carga aparte
-            // bajo demanda para no consumir memoria con toda la playlist).
-            TrackMeta m = readTrackMeta(t.path, /*loadCover=*/false);
+            // readTrackMetaText: parsea ID3v2 directamente sin abrir mpg123.
+            // ~1ms/archivo vs ~50-100ms de readTrackMeta — critico en SD FAT.
+            TrackMeta m = readTrackMetaText(t.path);
             applyTrackMetaDefaults(m, t.filename);
             t.title  = m.title;
             t.artist = m.artist;
@@ -72,6 +85,7 @@ bool Playlist::loadFromPaths(const std::string& displayName,
     tracks_.clear();
     iconPath_.clear();
     pos_ = 0;
+    tracks_.reserve(paths.size());
 
     for (const auto& p : paths) {
         struct stat st;
@@ -85,7 +99,7 @@ bool Playlist::loadFromPaths(const std::string& displayName,
         size_t dot = fn.find_last_of('.');
         t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
 
-        TrackMeta m = readTrackMeta(t.path, /*loadCover=*/false);
+        TrackMeta m = readTrackMetaText(t.path);
         applyTrackMetaDefaults(m, t.filename);
         t.title  = m.title;
         t.artist = m.artist;

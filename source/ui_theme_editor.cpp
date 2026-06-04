@@ -57,12 +57,13 @@ void teInit(ThemeEditorState& st, const Theme& theme) {
 }
 
 bool teSave(const ThemeEditorState& st) {
-    mkdir("sdmc:/music3ds",                0777);
-    mkdir("sdmc:/music3ds/themes",         0777);
-    mkdir("sdmc:/music3ds/themes/default", 0777);
-    std::ofstream f("sdmc:/music3ds/themes/default/theme.cfg");
+    mkdir("sdmc:/3ds",                                  0777);
+    mkdir("sdmc:/3ds/MonPlayer3ds",                     0777);
+    mkdir("sdmc:/3ds/MonPlayer3ds/themes",              0777);
+    mkdir("sdmc:/3ds/MonPlayer3ds/themes/default",      0777);
+    std::ofstream f("sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg");
     if (!f.is_open()) return false;
-    f << "# music3ds theme\n\n";
+    f << "# MonPlayer3ds theme\n\n";
     for (const auto& p : st.params) {
         if (p.isColor) {
             char hex[12];

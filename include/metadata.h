@@ -3,12 +3,12 @@
 #include <vector>
 #include <cstdint>
 
-// Lee metadatos ID3 de un MP3 usando mpg123. Devuelve titulo, artista,
-// album (UTF-8) y, opcionalmente, los bytes de la caratula embebida (APIC).
+// Lee metadatos de archivos de audio. Soporta ID3v2 (MP3/WAV), Vorbis
+// comments (OGG/Opus) y FLAC metadata. Devuelve titulo, artista, album
+// (UTF-8) y, opcionalmente, los bytes de la caratula embebida.
 //
-// Diseno: una sola pasada por archivo. El motor de audio NO comparte su
-// handle de mpg123 con esto (para no pisarse entre hilos): aqui se abre un
-// handle propio, ligero y de corta vida, solo para leer tags.
+// Cada funcion abre un handle propio de corta vida para no interferir
+// con el hilo de audio.
 
 struct TrackMeta {
     std::string title;     // vacio si no hay tag -> el caller usa el nombre de archivo
@@ -32,10 +32,9 @@ void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem);
 // y usa mpg123_length / bitrate sin escanear el MP3 completo.
 int readTrackDurationSec(const std::string& path);
 
-// Lee SOLO titulo/artista/album parseando el tag ID3v2 directamente, sin
-// abrir mpg123. Velocidad: ~1ms/archivo vs ~50-100ms con readTrackMeta.
-// Funciona para MP3 con ID3v2. Para OGG/FLAC/WAV devuelve meta vacia;
-// el caller debe usar applyTrackMetaDefaults con el nombre de archivo.
+// Lee SOLO titulo/artista/album de forma rapida (~1ms/archivo en SD).
+// Despacha por extension: ID3v2 para MP3/WAV, Vorbis comments para OGG/Opus,
+// metadata FLAC para .flac. Siempre rapido: no escanea el archivo completo.
 TrackMeta readTrackMetaText(const std::string& path);
 
 // Extrae SOLO la caratula, parseando el tag ID3v2 a mano leyendo unos pocos

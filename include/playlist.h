@@ -68,6 +68,12 @@ public:
     // Actualiza la duracion cacheada (p. ej. cuando el motor de audio la calcula).
     void setDurationForPath(const std::string& path, int sec);
 
+    // Actualiza titulo/artista/album de un track (llamado desde el hilo de metadatos).
+    void setMetaForPath(const std::string& path,
+                        const std::string& title,
+                        const std::string& artist,
+                        const std::string& album);
+
     // Acceso por indice estable (orden en carpeta, no el shuffle).
     const Track* trackAtIndex(size_t index) const;
 

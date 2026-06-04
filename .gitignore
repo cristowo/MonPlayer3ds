@@ -36,6 +36,7 @@ $RECYCLE.BIN/
 # --- Herramientas locales / asistentes ---
 .claude/
 .cursor/
+3DSident-next
 
 # --- Secretos y configuración local ---
 .env

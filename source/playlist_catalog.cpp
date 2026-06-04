@@ -33,7 +33,7 @@ void PlaylistCatalog::clear() {
 }
 
 void PlaylistCatalog::refreshCounts() {
-    const std::string base = "sdmc:/music3ds/playlists";
+    const std::string base = "sdmc:/3ds/MonPlayer3ds/playlists";
     for (auto& e : entries_) {
         if (e.isFavorites) continue;  // gestionado externamente por FavoritesDB
         e.trackCount = countAudio(base + "/" + e.folder);
@@ -54,7 +54,7 @@ void PlaylistCatalog::setFavoritesCount(int n) {
 
 bool PlaylistCatalog::scan() {
     clear();
-    const std::string base = "sdmc:/music3ds/playlists";
+    const std::string base = "sdmc:/3ds/MonPlayer3ds/playlists";
 
     DIR* d = opendir(base.c_str());
     if (!d) return false;

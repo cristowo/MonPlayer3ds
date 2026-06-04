@@ -23,7 +23,7 @@ bool Playlist::load(const std::string& folderName) {
     iconPath_.clear();
     pos_ = 0;
 
-    std::string dir = "sdmc:/music3ds/playlists/" + folderName;
+    std::string dir = "sdmc:/3ds/MonPlayer3ds/playlists/" + folderName;
 
     // Primer paso: contar archivos de audio para reservar capacidad exacta
     // y evitar las ~7 reallocations que haria el vector creciendo desde 0.
@@ -54,25 +54,16 @@ bool Playlist::load(const std::string& folderName) {
             t.path = dir + "/" + fn;
             size_t dot = fn.find_last_of('.');
             t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
-
-            // readTrackMetaText: parsea ID3v2 directamente sin abrir mpg123.
-            // ~1ms/archivo vs ~50-100ms de readTrackMeta — critico en SD FAT.
-            TrackMeta m = readTrackMetaText(t.path);
-            applyTrackMetaDefaults(m, t.filename);
-            t.title  = m.title;
-            t.artist = m.artist;
-            t.album  = m.album;
-
+            t.title  = t.filename;  // placeholder; el hilo de metadatos lo actualiza
             tracks_.push_back(std::move(t));
         }
     }
     closedir(d);
 
-    // Ordenar por artista y luego titulo para una lista mas natural.
+    // Orden inicial por nombre de archivo; se actualiza al cargarse los metadatos.
     std::sort(tracks_.begin(), tracks_.end(),
-              [](const Track&a, const Track&b){
-                  if (a.artist != b.artist) return a.artist < b.artist;
-                  return a.title < b.title;
+              [](const Track& a, const Track& b){
+                  return a.filename < b.filename;
               });
 
     rebuildOrder();
@@ -98,20 +89,14 @@ bool Playlist::loadFromPaths(const std::string& displayName,
         t.path = p;
         size_t dot = fn.find_last_of('.');
         t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
-
-        TrackMeta m = readTrackMetaText(t.path);
-        applyTrackMetaDefaults(m, t.filename);
-        t.title  = m.title;
-        t.artist = m.artist;
-        t.album  = m.album;
+        t.title  = t.filename;  // placeholder; el hilo de metadatos lo actualiza
 
         tracks_.push_back(std::move(t));
     }
 
     std::sort(tracks_.begin(), tracks_.end(),
               [](const Track& a, const Track& b){
-                  if (a.artist != b.artist) return a.artist < b.artist;
-                  return a.title < b.title;
+                  return a.filename < b.filename;
               });
 
     rebuildOrder();
@@ -181,8 +166,19 @@ const Track* Playlist::trackAtIndex(size_t index) const {
 void Playlist::setDurationForPath(const std::string& path, int sec) {
     if (sec <= 0) return;
     for (auto& t : tracks_) {
+        if (t.path == path) { t.durationSec = sec; break; }
+    }
+}
+
+void Playlist::setMetaForPath(const std::string& path,
+                               const std::string& title,
+                               const std::string& artist,
+                               const std::string& album) {
+    for (auto& t : tracks_) {
         if (t.path == path) {
-            t.durationSec = sec;
+            t.title  = title;
+            t.artist = artist;
+            t.album  = album;
             break;
         }
     }

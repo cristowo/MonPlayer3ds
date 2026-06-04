@@ -4,9 +4,9 @@
 #include <mutex>
 #include <3ds.h>
 
-// Motor de audio para 3DS basado en NDSP (DSP de Nintendo) con doble
+// Motor de audio para 3DS basado en NDSP (DSP de Nintendo) con triple
 // wave buffer y un hilo dedicado que rellena los buffers a medida que
-// se consumen. Decodifica MP3 con mpg123 (se anaden mas formatos luego).
+// se consumen. Soporta: MP3, OGG Vorbis, Opus, FLAC, WAV.
 //
 // Uso tipico:
 //   AudioEngine audio;

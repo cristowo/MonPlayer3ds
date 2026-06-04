@@ -14,7 +14,7 @@ static std::string trim(const std::string& s) {
 Theme::Theme() : name_("default") {}
 
 bool Theme::load(const std::string& name) {
-    std::string path = "sdmc:/music3ds/themes/" + name + "/theme.cfg";
+    std::string path = "sdmc:/3ds/MonPlayer3ds/themes/" + name + "/theme.cfg";
     std::ifstream f(path);
     if (!f.is_open()) return false;
 

@@ -1,5 +1,18 @@
 #include "metadata.h"
 #include <mpg123.h>
+
+#if __has_include(<tremor/ivorbisfile.h>)
+#  define HAVE_VORBIS 1
+#  include <tremor/ivorbisfile.h>
+#endif
+#if __has_include(<opusfile.h>)
+#  define HAVE_OPUS 1
+#  include <opusfile.h>
+#endif
+#if __has_include(<FLAC/metadata.h>)
+#  define HAVE_FLAC 1
+#  include <FLAC/metadata.h>
+#endif
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
@@ -226,10 +239,10 @@ static std::string decodeId3TextPayload(const uint8_t* data, size_t size) {
     const uint8_t* p = data + 1;
     size_t len = size - 1;
 
-    if (len > 0 && p[len - 1] == 0) --len;
-    if (len == 0) return "";
-
     if (enc == 0 || enc == 3) {
+        // Latin-1 / UTF-8: terminador de 1 byte
+        if (len > 0 && p[len - 1] == 0) --len;
+        if (len == 0) return "";
         if (len >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
             p += 3;
             len -= 3;
@@ -237,6 +250,7 @@ static std::string decodeId3TextPayload(const uint8_t* data, size_t size) {
         return cleanMetaText(std::string((const char*)p, len));
     }
     if (enc == 1) {
+        // UTF-16 con BOM: utf16ToUtf8 ya para en cu==0, no stripear aqui
         bool le = true;
         if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE) { p += 2; len -= 2; le = true; }
         else if (len >= 2 && p[0] == 0xFE && p[1] == 0xFF) { p += 2; len -= 2; le = false; }
@@ -244,6 +258,7 @@ static std::string decodeId3TextPayload(const uint8_t* data, size_t size) {
         return utf16ToUtf8(p, len, le);
     }
     if (enc == 2) {
+        // UTF-16 BE: idem
         if (len % 2 == 1) --len;
         return utf16ToUtf8(p, len, false);
     }
@@ -278,8 +293,101 @@ static bool isMetaTextFrame(const uint8_t* id, int idLen) {
     return false;
 }
 
+// ------------------------------------------------------------------
+// Lectura de tags para formatos no-MP3
+// ------------------------------------------------------------------
+
+// Parsea una entrada "CLAVE=valor" de Vorbis comments al TrackMeta.
+static void applyVorbisComment(const char* comment, TrackMeta& meta) {
+    const char* eq = strchr(comment, '=');
+    if (!eq) return;
+    size_t klen = (size_t)(eq - comment);
+    const char* val = eq + 1;
+    // Comparacion de clave case-insensitive (los campos son ASCII puro)
+    char key[16] = {};
+    if (klen >= sizeof(key)) return;
+    for (size_t i = 0; i < klen; ++i)
+        key[i] = (char)toupper((unsigned char)comment[i]);
+    if (strcmp(key, "TITLE")  == 0 && meta.title.empty())  meta.title  = val;
+    else if (strcmp(key, "ARTIST") == 0 && meta.artist.empty()) meta.artist = val;
+    else if (strcmp(key, "ALBUM")  == 0 && meta.album.empty())  meta.album  = val;
+}
+
+#ifdef HAVE_VORBIS
+static TrackMeta readOggMeta(const std::string& path) {
+    TrackMeta meta;
+    OggVorbis_File vf;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return meta;
+    if (ov_open(f, &vf, nullptr, 0) != 0) { fclose(f); return meta; }
+    vorbis_comment* vc = ov_comment(&vf, -1);
+    if (vc) {
+        for (int i = 0; i < vc->comments; ++i)
+            applyVorbisComment(vc->user_comments[i], meta);
+    }
+    ov_clear(&vf);
+    return meta;
+}
+#endif
+
+#ifdef HAVE_OPUS
+static TrackMeta readOpusMeta(const std::string& path) {
+    TrackMeta meta;
+    int err = 0;
+    OggOpusFile* of = op_open_file(path.c_str(), &err);
+    if (!of) return meta;
+    const OpusTags* tags = op_tags(of, -1);
+    if (tags) {
+        for (int i = 0; i < tags->comments; ++i)
+            applyVorbisComment(tags->user_comments[i], meta);
+    }
+    op_free(of);
+    return meta;
+}
+#endif
+
+#ifdef HAVE_FLAC
+static TrackMeta readFlacMeta(const std::string& path) {
+    TrackMeta meta;
+    FLAC__StreamMetadata* block = nullptr;
+    if (!FLAC__metadata_get_tags(path.c_str(), &block)) return meta;
+    if (block && block->type == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
+        FLAC__StreamMetadata_VorbisComment& vc = block->data.vorbis_comment;
+        for (FLAC__uint32 i = 0; i < vc.num_comments; ++i)
+            applyVorbisComment((const char*)vc.comments[i].entry, meta);
+    }
+    if (block) FLAC__metadata_object_delete(block);
+    return meta;
+}
+#endif
+
+// Helper de extension case-insensitive para metadata.cpp
+static bool pathEndsWith(const std::string& path, const char* e) {
+    size_t n = strlen(e), m = path.size();
+    if (m < n) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (tolower((unsigned char)path[m-n+i]) != e[i]) return false;
+    return true;
+}
+
+// Parser ID3v2 rapido: solo para MP3 y WAV con tags ID3 embebidos.
+static TrackMeta readId3Meta(const std::string& path);
+
 // Parser ID3v2 rapido: lee frames de texto del tag (sin mpg123_scan).
 TrackMeta readTrackMetaText(const std::string& path) {
+#ifdef HAVE_VORBIS
+    if (pathEndsWith(path, ".ogg"))  return readOggMeta(path);
+#endif
+#ifdef HAVE_OPUS
+    if (pathEndsWith(path, ".opus")) return readOpusMeta(path);
+#endif
+#ifdef HAVE_FLAC
+    if (pathEndsWith(path, ".flac")) return readFlacMeta(path);
+#endif
+    return readId3Meta(path);  // .mp3 y .wav (ID3v2 opcional en WAV)
+}
+
+static TrackMeta readId3Meta(const std::string& path) {
     TrackMeta meta;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return meta;
@@ -404,41 +512,104 @@ void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem) {
 }
 
 int readTrackDurationSec(const std::string& path) {
-    int err = MPG123_OK;
-    mpg123_handle* mh = mpg123_new(nullptr, &err);
-    if (!mh) return 0;
-
-    if (mpg123_open(mh, path.c_str()) != MPG123_OK) {
-        mpg123_delete(mh);
-        return 0;
-    }
-
-    long rate = 44100;
-    int ch = 2, enc = 0;
-    if (mpg123_getformat(mh, &rate, &ch, &enc) != MPG123_OK || rate <= 0) {
-        mpg123_close(mh);
-        mpg123_delete(mh);
-        return 0;
-    }
-
     double dur = 0.0;
-    off_t lenSamples = mpg123_length(mh);
-    if (lenSamples > 0) {
-        dur = (double)lenSamples / (double)rate;
-    } else {
-        struct mpg123_frameinfo fi;
-        if (mpg123_info(mh, &fi) == MPG123_OK && fi.bitrate > 0) {
-            struct stat st;
-            if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
-                double bytesPerSec = (double)fi.bitrate * 1000.0 / 8.0;
-                if (bytesPerSec > 0.0)
-                    dur = (double)st.st_size / bytesPerSec;
+
+#ifdef HAVE_VORBIS
+    if (dur <= 0.0 && pathEndsWith(path, ".ogg")) {
+        OggVorbis_File vf;
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f) {
+            if (ov_open(f, &vf, nullptr, 0) == 0) {
+                ogg_int64_t ms = ov_time_total(&vf, -1);
+                if (ms > 0) dur = ms / 1000.0;
+                ov_clear(&vf);
+            } else {
+                fclose(f);
             }
         }
     }
-
-    mpg123_close(mh);
-    mpg123_delete(mh);
+#endif
+#ifdef HAVE_OPUS
+    if (dur <= 0.0 && pathEndsWith(path, ".opus")) {
+        int err = 0;
+        OggOpusFile* of = op_open_file(path.c_str(), &err);
+        if (of) {
+            ogg_int64_t total = op_pcm_total(of, -1);
+            if (total > 0) dur = (double)total / 48000.0;
+            op_free(of);
+        }
+    }
+#endif
+#ifdef HAVE_FLAC
+    if (dur <= 0.0 && pathEndsWith(path, ".flac")) {
+        FLAC__StreamMetadata si;
+        if (FLAC__metadata_get_streaminfo(path.c_str(), &si)) {
+            uint64_t total = si.data.stream_info.total_samples;
+            uint32_t rate  = si.data.stream_info.sample_rate;
+            if (total > 0 && rate > 0) dur = (double)total / (double)rate;
+        }
+    }
+#endif
+    if (dur <= 0.0 && pathEndsWith(path, ".wav")) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f) {
+            auto rU16 = [](const uint8_t* p){ return (uint16_t)(p[0]|(p[1]<<8)); };
+            auto rU32 = [](const uint8_t* p){
+                return (uint32_t)(p[0]|(p[1]<<8)|(p[2]<<16)|(p[3]<<24)); };
+            uint8_t riff[12];
+            if (fread(riff,1,12,f)==12 &&
+                memcmp(riff,"RIFF",4)==0 && memcmp(riff+8,"WAVE",4)==0) {
+                uint16_t channels=0, bps=0;
+                uint32_t sampleRate=0, dataSize=0;
+                uint8_t cHdr[8];
+                while (fread(cHdr,1,8,f)==8) {
+                    uint32_t csz = rU32(cHdr+4);
+                    if (memcmp(cHdr,"fmt ",4)==0 && csz>=16) {
+                        uint8_t fmt[16];
+                        if (fread(fmt,1,16,f)==16) {
+                            channels   = rU16(fmt+2);
+                            sampleRate = rU32(fmt+4);
+                            bps        = rU16(fmt+14);
+                        }
+                        if (csz>16) fseek(f,(long)(csz-16+(csz&1)),SEEK_CUR);
+                    } else if (memcmp(cHdr,"data",4)==0) {
+                        dataSize = csz; break;
+                    } else {
+                        fseek(f,(long)(csz+(csz&1)),SEEK_CUR);
+                    }
+                }
+                int bpf = channels * (bps/8);
+                if (bpf > 0 && sampleRate > 0)
+                    dur = (double)dataSize / ((double)bpf * sampleRate);
+            }
+            fclose(f);
+        }
+    }
+    // MP3: Xing header o estimacion por bitrate
+    if (dur <= 0.0) {
+        int err2 = MPG123_OK;
+        mpg123_handle* mh = mpg123_new(nullptr, &err2);
+        if (mh) {
+            if (mpg123_open(mh, path.c_str()) == MPG123_OK) {
+                long rate = 44100; int ch2 = 2, enc = 0;
+                if (mpg123_getformat(mh, &rate, &ch2, &enc) == MPG123_OK && rate > 0) {
+                    off_t lenS = mpg123_length(mh);
+                    if (lenS > 0) {
+                        dur = (double)lenS / (double)rate;
+                    } else {
+                        struct mpg123_frameinfo fi;
+                        if (mpg123_info(mh, &fi) == MPG123_OK && fi.bitrate > 0) {
+                            struct stat st;
+                            if (stat(path.c_str(), &st)==0 && st.st_size>0)
+                                dur = (double)st.st_size / ((double)fi.bitrate * 125.0);
+                        }
+                    }
+                }
+                mpg123_close(mh);
+            }
+            mpg123_delete(mh);
+        }
+    }
 
     if (dur <= 0.0) return 0;
     int sec = (int)(dur + 0.5);

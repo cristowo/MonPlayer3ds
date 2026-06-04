@@ -101,6 +101,22 @@ struct DurationJob {
 };
 static DurationJob g_durJob;
 
+// Carga de metadatos (titulo/artista/album) en segundo plano.
+struct MetaJob {
+    LightLock lock;
+    std::vector<std::string> queue;
+    size_t nextIndex = 0;
+    std::atomic<uint32_t> generation{0};
+    uint32_t workGen = 0;
+
+    std::string resultPath;
+    std::string resultTitle, resultArtist, resultAlbum;
+    uint32_t resultGen = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+};
+static MetaJob g_metaJob;
+
 // -----------------------------------------------------------------------
 // Utilidades de archivo
 // -----------------------------------------------------------------------
@@ -152,6 +168,8 @@ int main() {
     aptSetSleepAllowed(false);
     osSetSpeedupEnable(true);   // activa cache L2 y max clock en New 3DS
     ptmuInit();
+    mcuHwcInit();
+    dspInit();
 
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
     C3D_RenderTarget* bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
@@ -187,6 +205,8 @@ int main() {
 
     LightLock_Init(&g_durJob.lock);
     g_durJob.running.store(true);
+    LightLock_Init(&g_metaJob.lock);
+    g_metaJob.running.store(true);
 
     auto startDurationScan = [&](){
         uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
@@ -202,6 +222,24 @@ int main() {
                 g_durJob.queue.push_back(t->path);
         }
         LightLock_Unlock(&g_durJob.lock);
+    };
+
+    // Encola todas las pistas para cargar titulo/artista/album en segundo plano.
+    // La pista actual va primero para que su metadata aparezca cuanto antes.
+    auto startMetaScan = [&](){
+        uint32_t gen = g_metaJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_metaJob.lock);
+        g_metaJob.queue.clear();
+        g_metaJob.nextIndex = 0;
+        g_metaJob.workGen = gen;
+        const Track* cur = pl.current();
+        if (cur) g_metaJob.queue.push_back(cur->path);
+        for (size_t i = 0; i < pl.size(); ++i) {
+            const Track* t = pl.trackAtIndex(i);
+            if (t && (!cur || t->path != cur->path))
+                g_metaJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_metaJob.lock);
     };
 
     auto rebuildLikedCache = [&]() {
@@ -227,6 +265,21 @@ int main() {
         }
     };
 
+    auto pollMeta = [&](){
+        while (g_metaJob.resultReady.load()) {
+            LightLock_Lock(&g_metaJob.lock);
+            std::string path   = g_metaJob.resultPath;
+            std::string title  = g_metaJob.resultTitle;
+            std::string artist = g_metaJob.resultArtist;
+            std::string album  = g_metaJob.resultAlbum;
+            uint32_t gen       = g_metaJob.resultGen;
+            g_metaJob.resultReady.store(false);
+            LightLock_Unlock(&g_metaJob.lock);
+            if (gen == g_metaJob.workGen)
+                pl.setMetaForPath(path, title, artist, album);
+        }
+    };
+
     // -- Abre una playlist y reinicia el scroll de canciones --
     auto openPlaylist = [&](size_t i){
         const PlaylistEntry* pe = catalog.at(i);
@@ -242,6 +295,7 @@ int main() {
         songScrollF  = 0.f;
         songScrollV  = 0.f;
         pl.setRepeat(Playlist::Repeat::All);
+        startMetaScan();
         startDurationScan();
         songLikedCacheDirty = true;
         if (audioOk && haveMusic && pl.current())
@@ -249,28 +303,28 @@ int main() {
     };
 
     // -- Barra de botones 320x36 --
-    LoadedImage btnBar = loadPngImage("sdmc:/music3ds/icons/buttons.png");
+    LoadedImage btnBar = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/buttons.png");
 
     // -- Iconos de la barra de estado superior --
     // Bateria: [0-4] = niveles 1-5 (20%-100%), [5] = cargando
     LoadedImage icBatt[6];
     {
         const char* p[6] = {
-            "sdmc:/music3ds/icons/batt_1.png",
-            "sdmc:/music3ds/icons/batt_2.png",
-            "sdmc:/music3ds/icons/batt_3.png",
-            "sdmc:/music3ds/icons/batt_4.png",
-            "sdmc:/music3ds/icons/batt_5.png",
-            "sdmc:/music3ds/icons/batt_charging.png"
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_1.png",
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_2.png",
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_3.png",
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_4.png",
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_5.png",
+            "sdmc:/3ds/MonPlayer3ds/icons/batt_charging.png"
         };
         for (int i = 0; i < 6; ++i) icBatt[i] = loadPngImage(p[i]);
     }
-    LoadedImage icShuffle   = loadPngImage("sdmc:/music3ds/icons/shuffle.png");
-    LoadedImage icRepeatAll = loadPngImage("sdmc:/music3ds/icons/repeat_all.png");
-    LoadedImage icRepeatOne = loadPngImage("sdmc:/music3ds/icons/repeat_one.png");
-    LoadedImage defaultCoverImg    = loadPngImage("sdmc:/music3ds/icons/default_cover.png");
-    LoadedImage defaultPlaylistImg = loadPngImage("sdmc:/music3ds/icons/default_playlist.png");
-    LoadedImage icPlaySmall        = loadPngImage("sdmc:/music3ds/icons/play_small.png");
+    LoadedImage icShuffle   = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/shuffle.png");
+    LoadedImage icRepeatAll = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/repeat_all.png");
+    LoadedImage icRepeatOne = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/repeat_one.png");
+    LoadedImage defaultCoverImg    = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/default_cover.png");
+    LoadedImage defaultPlaylistImg = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/default_playlist.png");
+    LoadedImage icPlaySmall        = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/play_small.png");
 
     // -- Carga asincrona de caratula --
     LoadedImage currentCover;
@@ -342,6 +396,53 @@ int main() {
     };
     Thread durationThread = threadCreate(durationThreadFn, nullptr, 32*1024,
                                          mainPrio+2, -1, false);
+
+    auto metaThreadFn = +[](void*){
+        while (g_metaJob.running.load()) {
+            std::string path;
+            uint32_t gen = 0;
+            bool work = false;
+
+            LightLock_Lock(&g_metaJob.lock);
+            if (g_metaJob.nextIndex < g_metaJob.queue.size()) {
+                path = g_metaJob.queue[g_metaJob.nextIndex++];
+                gen  = g_metaJob.workGen;
+                work = true;
+            }
+            LightLock_Unlock(&g_metaJob.lock);
+
+            if (work) {
+                // Esperar a que el resultado anterior sea consumido por el hilo principal.
+                while (g_metaJob.resultReady.load()) svcSleepThread(2 * 1000000LL);
+
+                size_t sl  = path.rfind('/');
+                size_t dot = path.rfind('.');
+                std::string fn   = (sl != std::string::npos) ? path.substr(sl + 1) : path;
+                std::string stem = (dot != std::string::npos && dot > sl)
+                                   ? fn.substr(0, fn.size() - (path.size() - dot))
+                                   : fn;
+
+                TrackMeta m = readTrackMetaText(path);
+                applyTrackMetaDefaults(m, stem);
+
+                LightLock_Lock(&g_metaJob.lock);
+                if (gen == g_metaJob.workGen) {
+                    g_metaJob.resultPath   = path;
+                    g_metaJob.resultTitle  = m.title;
+                    g_metaJob.resultArtist = m.artist;
+                    g_metaJob.resultAlbum  = m.album;
+                    g_metaJob.resultGen    = gen;
+                    g_metaJob.resultReady.store(true);
+                }
+                LightLock_Unlock(&g_metaJob.lock);
+                svcSleepThread(3 * 1000000LL);
+            } else {
+                svcSleepThread(25 * 1000000LL);
+            }
+        }
+    };
+    Thread metaThread = threadCreate(metaThreadFn, nullptr, 32*1024,
+                                     mainPrio+2, -1, false);
 
     auto refreshCover = [&](){
         const Track* cur = pl.current();
@@ -477,6 +578,11 @@ int main() {
     const float JUMP_X = 292.f;            // SONG_SB_X(314) - JUMP_W - 2
     const float JUMP_Y = (HEADER_H - JUMP_H) * 0.5f;
 
+    // Boton de busqueda (lupa), justo a la izquierda del Jump
+    const float SRCH_W = 20.f, SRCH_H = 12.f;
+    const float SRCH_X = JUMP_X - SRCH_W - 2.f;   // 270
+    const float SRCH_Y = JUMP_Y;
+
     // Controles (5 botones)
     const float CTRL_ZONE_Y = SEEK_ZONE_Y + SEEK_ZONE_H + 2.f;  // 202
     const float CTRL_H      = 36.f;
@@ -526,12 +632,18 @@ int main() {
     float dragFrac    = 0.f;
 
     // Modal de opciones de cancion
-    enum class SongMenuState { None, Main, PlPicker, Loading };
+    enum class SongMenuState { None, Main, PlPicker, Loading, Search };
     SongMenuState songMenuState  = SongMenuState::None;
     int  songMenuTrackIdx = -1;
     bool songMenuIsMove   = false;
     float songMenuPlScroll = 0.f;
     int  tzModalBtn  = -1;
+
+    // Estado del buscador
+    std::string      searchQuery;
+    std::vector<int> searchResults;   // indices de orden que coinciden
+    float            searchScrollF = 0.f;
+    int              searchCursor  = 0;
 
     // Operacion de archivo pendiente (se ejecuta tras C3D_FrameEnd con pantalla de carga)
     bool pendingIsDelete = false;
@@ -556,12 +668,23 @@ int main() {
     int plPickerCursor  = 0;  // fila activa en el selector de playlists
 
     // Bateria y hora (actualizacion periodica)
-    u8  battLevel        = 0;   // nivel 0-5 via PTMU
+    u8  battLevel        = 0;   // porcentaje 0-100 via MCUHWC
     u8  battCharging     = 0;   // 1 si esta cargando
     int battUpdateTimer  = 0;
     int timeUpdateTimer  = 0;
     char statusTimeStr[12] = "--:--";
     char statusDateStr[12] = "--/--";
+
+    // Estado de auriculares (sondeo cada 30 frames ~0.5s)
+    // Reg 0x0F del MCU I2C Device3: bit 0x02 = auriculares conectados
+    // Ref: https://www.3dbrew.org/wiki/I2C_Registers#Device_3
+    auto checkHeadphone = []() -> bool {
+        bool inserted = false;
+        DSP_GetHeadphoneStatus(&inserted);
+        return inserted;
+    };
+    bool headphoneConnected  = checkHeadphone();
+    int  headphoneCheckTimer = 0;
 
     // Microcortes de la pantalla tactil
     bool touchActivePrev   = false;
@@ -569,7 +692,7 @@ int main() {
 
     // Gesto tactil
     enum class TZone {
-        None, Ctrl, Progress, Jump,
+        None, Ctrl, Progress, Jump, SearchBtn,
         PlList, PlSB,
         SongList, SongSB
     };
@@ -591,6 +714,7 @@ int main() {
         // Header
         if (ty < (int)LIST_Y0) {
             if (tx >= (int)JUMP_X && tx < (int)(JUMP_X+JUMP_W)) return TZone::Jump;
+            if (tx >= (int)SRCH_X && tx < (int)(SRCH_X+SRCH_W)) return TZone::SearchBtn;
             return TZone::None;
         }
         // Lista
@@ -740,7 +864,7 @@ int main() {
                     std::string fname = (sl != std::string::npos)
                                         ? t->path.substr(sl + 1) : t->path;
                     std::string srcPath = t->path;
-                    std::string destDir = "sdmc:/music3ds/playlists/" + destFolder;
+                    std::string destDir = "sdmc:/3ds/MonPlayer3ds/playlists/" + destFolder;
                     std::string dstPath = destDir + "/" + fname;
 
                     bool wasCur     = ((int)pl.currentOrderIndex() == songMenuTrackIdx);
@@ -841,6 +965,14 @@ int main() {
         bool lidClosed = (shellState == 0);
 
         if (lidClosed) {
+            // Caso 1: tapa cerrada sin auriculares → pausar
+            // Caso 2: tapa cerrada con auriculares → seguir reproduciendo
+            // Caso 3: tapa cerrada con auriculares, se desconectan → pausar
+            bool hp = checkHeadphone();
+            if (audioOk && !hp && !audio.isPaused())
+                audio.togglePause();
+            headphoneConnected = hp;
+
             if (audioOk && audio.finished()) {
                 audio.clearFinished();
                 const Track* t = pl.next();
@@ -848,8 +980,18 @@ int main() {
             }
             refreshCover();
             pollDurations();
+            pollMeta();
             svcSleepThread(50 * 1000000LL);
             continue;
+        }
+
+        // Caso 4: tapa abierta, se desconectan los auriculares → pausar
+        if (audioOk && ++headphoneCheckTimer >= 30) {
+            headphoneCheckTimer = 0;
+            bool hp = checkHeadphone();
+            if (headphoneConnected && !hp && !audio.isPaused())
+                audio.togglePause();
+            headphoneConnected = hp;
         }
 
         // == THEME EDITOR ==
@@ -970,7 +1112,7 @@ int main() {
             // Header
             C2D_DrawRectSolid(0, 0, 0.2f, 400.f, 26.f, C2D_Color32(0x14,0x14,0x20,0xFF));
             C2D_DrawRectSolid(0, 26.f, 0.25f, 400.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
-            uiDrawTextEllipsis(textBuf, "music3ds", 8.f, 6.f, 120.f, 0.44f, acc.abgr(), 0.3f);
+            uiDrawTextEllipsis(textBuf, "MonPlayer3ds", 8.f, 6.f, 120.f, 0.44f, acc.abgr(), 0.3f);
 
             // Nombre de la playlist seleccionada en el header
             if (!catalog.empty()) {
@@ -999,7 +1141,7 @@ int main() {
 
             // Grid de iconos (solo filas visibles)
             if (catalog.empty() || (catalog.size() == 1 && catalog.at(0)->isFavorites && favDB.count() == 0)) {
-                uiDrawTextEllipsis(textBuf, "No hay playlists en sdmc:/music3ds/playlists/",
+                uiDrawTextEllipsis(textBuf, "No hay playlists en sdmc:/3ds/MonPlayer3ds/playlists/",
                                    20.f, 108.f, 360.f, 0.46f, dim.abgr(), 0.5f);
             }
             for (int i = 0; i < total; ++i) {
@@ -1126,14 +1268,14 @@ int main() {
                 C2D_DrawRectSolid(0, 20.f, 0.25f, 320.f, 1.f, C2D_Color32(0x30,0x30,0x45,0xFF));
 
                 struct { const char* label; const char* valor; } info[] = {
-                    { "App",       "music3ds"                          },
+                    { "App",       "MonPlayer3ds"                          },
                     { "Version",   "1.0"                               },
                     { "Plataforma","Nintendo 3DS (citro2d/devkitARM)"  },
                     { "",          ""                                   },
                     { "Formatos",  "MP3  OGG  OPUS  FLAC  WAV"        },
-                    { "Playlists", "sdmc:/music3ds/playlists/"         },
-                    { "Temas",     "sdmc:/music3ds/themes/"            },
-                    { "Favoritos", "sdmc:/music3ds/favorites.txt"      },
+                    { "Playlists", "sdmc:/3ds/MonPlayer3ds/playlists/"         },
+                    { "Temas",     "sdmc:/3ds/MonPlayer3ds/themes/"            },
+                    { "Favoritos", "sdmc:/3ds/MonPlayer3ds/favorites.txt"      },
                     { "",          ""                                   },
                     { "Controles", "D-pad  A  B  X  L  R  Y  START"   },
                     { "Pantalla",  "Superior=playlists Inf=control"    },
@@ -1166,6 +1308,9 @@ int main() {
                 songMenuState = SongMenuState::Main;
             } else if (songMenuState == SongMenuState::Main) {
                 songMenuState = SongMenuState::None;
+            } else if (songMenuState == SongMenuState::Search) {
+                songMenuState = SongMenuState::None;
+                searchResults.clear();
             } else {
                 screen = Screen::Selector; continue;
             }
@@ -1194,6 +1339,29 @@ int main() {
                     songMenuPlScroll = rel - 7.f;
             }
             if (kDown & KEY_A) { execModalPick(plPickerCursor); kAConsumed = true; }
+        } else if (songMenuState == SongMenuState::Search) {
+            int srchTotal = (int)searchResults.size();
+            const int SRCH_ROWS = 8;
+            if (kDown & KEY_DUP) {
+                if (searchCursor > 0) searchCursor--;
+                if (searchCursor < (int)searchScrollF) searchScrollF = (float)searchCursor;
+            }
+            if (kDown & KEY_DDOWN) {
+                if (searchCursor < srchTotal - 1) searchCursor++;
+                if (searchCursor >= (int)searchScrollF + SRCH_ROWS)
+                    searchScrollF = (float)(searchCursor - SRCH_ROWS + 1);
+            }
+            if ((kDown & KEY_A) && searchCursor >= 0 && searchCursor < srchTotal) {
+                size_t orderIdx = (size_t)searchResults[(size_t)searchCursor];
+                const Track* ts = pl.jumpToOrder(orderIdx);
+                if (ts && audioOk) { audio.play(ts->path); refreshCover(); }
+                songCursor = (int)orderIdx;
+                int mxs = (int)pl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
+                songScrollF = clampf((float)((int)orderIdx - LIST_MAX_LINES/2), 0.f, (float)mxs);
+                songMenuState = SongMenuState::None;
+                searchResults.clear();
+                kAConsumed = true;
+            }
         }
 
         // Cursor: asegura que este dentro de rango
@@ -1294,7 +1462,7 @@ int main() {
         // -- Actualizar bateria y hora periodicamente --
         if (++battUpdateTimer >= 180) {
             battUpdateTimer = 0;
-            PTMU_GetBatteryLevel(&battLevel);
+            MCUHWC_GetBatteryLevel(&battLevel);
             PTMU_GetBatteryChargeState(&battCharging);
         }
         if (++timeUpdateTimer >= 60) {
@@ -1339,17 +1507,29 @@ int main() {
                             songMenuCursor = i;
                         }
                     }
-                } else { // PlPicker
+                } else if (songMenuState == SongMenuState::PlPicker) {
                     if (tx >= 14 && tx < 300) {
                         int row = (int)((ty - 32.f) / 22.f);
                         if (ty >= 32 && row >= 0 && row < 8) {
                             tzModalBtn = row + 10;
-                            // +1 para saltar la entrada de favoritos (idx 0 del catalogo)
                             plPickerCursor = (int)songMenuPlScroll + row + 1;
                         }
                     }
                     if (ty >= 212 && ty < 236 && tx >= 20 && tx < 300)
                         tzModalBtn = 99;
+                } else if (songMenuState == SongMenuState::Search) {
+                    tzLastY = (float)ty;
+                    // Filas de resultados: y=26..202 (8 filas de 22px)
+                    if (tx >= 14 && tx < 292 && ty >= 26 && ty < 202) {
+                        int row = (int)((ty - 26.f) / 22.f);
+                        if (row >= 0 && row < 8) {
+                            tzModalBtn = row + 20;
+                            searchCursor = (int)searchScrollF + row;
+                        }
+                    }
+                    // Boton cerrar (X) en esquina superior derecha
+                    if (tx >= 291 && tx < 309 && ty >= 8 && ty < 22)
+                        tzModalBtn = 200;
                 }
             } else {
 
@@ -1409,6 +1589,12 @@ int main() {
             int mx2 = (int)catalog.size() - 8; if (mx2 < 0) mx2 = 0;
             songMenuPlScroll = clampf(songMenuPlScroll - dy2 / 22.f, 0.f, (float)mx2);
         }
+        if (touchActive && touchActivePrev && songMenuState == SongMenuState::Search && touchRaw) {
+            float dy3 = (float)touch.py - tzLastY;
+            tzLastY = (float)touch.py;
+            int mx3 = (int)searchResults.size() - 8; if (mx3 < 0) mx3 = 0;
+            searchScrollF = clampf(searchScrollF - dy3 / 22.f, 0.f, (float)mx3);
+        }
 
         if (touchActive && touchActivePrev && tzActive!=TZone::None &&
             songMenuState == SongMenuState::None) {
@@ -1459,12 +1645,30 @@ int main() {
             if (songMenuState != SongMenuState::None && tzModalBtn >= 0) {
                 if (songMenuState == SongMenuState::Main) {
                     execModalMain(tzModalBtn);
-                } else { // PlPicker
+                } else if (songMenuState == SongMenuState::PlPicker) {
                     if (tzModalBtn == 99)
                         songMenuState = SongMenuState::None;
                     else if (tzModalBtn >= 10)
-                        // +1 para saltar favoritos (idx 0); el cursor ya lleva el +1
                         execModalPick(plPickerCursor);
+                } else if (songMenuState == SongMenuState::Search) {
+                    if (tzModalBtn == 200) {
+                        // Boton cerrar
+                        songMenuState = SongMenuState::None;
+                        searchResults.clear();
+                    } else if (tzModalBtn >= 20) {
+                        int sidx = (int)searchScrollF + (tzModalBtn - 20);
+                        if (sidx >= 0 && sidx < (int)searchResults.size()) {
+                            size_t orderIdx = (size_t)searchResults[(size_t)sidx];
+                            const Track* ts = pl.jumpToOrder(orderIdx);
+                            if (ts && audioOk) { audio.play(ts->path); refreshCover(); }
+                            songCursor = (int)orderIdx;
+                            int mxs = (int)pl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
+                            songScrollF = clampf((float)((int)orderIdx - LIST_MAX_LINES/2),
+                                                 0.f, (float)mxs);
+                            songMenuState = SongMenuState::None;
+                            searchResults.clear();
+                        }
+                    }
                 }
                 tzModalBtn = -1;
             } else if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
@@ -1489,6 +1693,37 @@ int main() {
                 int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
                 songScrollF=clampf((float)(cur-LIST_MAX_LINES/2),0.f,(float)mx);
                 songScrollV=0.f;
+            } else if (tzActive==TZone::SearchBtn && !tzMoved) {
+                if (haveMusic && pl.size() > 0) {
+                    // Abrir teclado del sistema para ingresar la busqueda
+                    SwkbdState swkbd;
+                    swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 64);
+                    swkbdSetHintText(&swkbd, "Buscar en playlist...");
+                    swkbdSetValidation(&swkbd, SWKBD_ANYTHING, 0, 0);
+                    char srchBuf[65] = {};
+                    SwkbdButton srchBtn = swkbdInputText(&swkbd, srchBuf, sizeof(srchBuf));
+                    if (srchBtn == SWKBD_BUTTON_RIGHT && srchBuf[0] != '\0') {
+                        searchQuery = srchBuf;
+                        searchResults.clear();
+                        searchScrollF = 0.f;
+                        searchCursor  = 0;
+                        // Filtrar: buscar en titulo, artista y album (case-insensitive)
+                        std::string qLow = searchQuery;
+                        for (auto& c : qLow) c = (char)tolower((unsigned char)c);
+                        for (size_t si = 0; si < pl.size(); ++si) {
+                            const Track* ts = pl.trackAtOrder(si);
+                            if (!ts) continue;
+                            auto has = [&](const std::string& s) {
+                                std::string sL = s;
+                                for (auto& c : sL) c = (char)tolower((unsigned char)c);
+                                return sL.find(qLow) != std::string::npos;
+                            };
+                            if (has(ts->title) || has(ts->artist) || has(ts->album))
+                                searchResults.push_back((int)si);
+                        }
+                        songMenuState = SongMenuState::Search;
+                    }
+                }
             } else if (tzActive==TZone::PlList) {
                 if (!tzMoved && tzTapRow>=0) {
                     int idx=(int)plScrollF+tzTapRow;
@@ -1545,6 +1780,7 @@ int main() {
         }
         refreshCover();
         pollDurations();
+        pollMeta();
         // pollCover() se llama DESPUES de C3D_FrameBegin para garantizar que
         // el GPU ya termino el frame anterior antes de liberar la textura vieja.
 
@@ -1608,7 +1844,7 @@ int main() {
             float rx = 396.f;
 
             // Porcentaje de bateria (extremo derecho)
-            char battPct[8]; snprintf(battPct, sizeof(battPct), "%d%%", (int)battLevel * 20);
+            char battPct[8]; snprintf(battPct, sizeof(battPct), "%d%%", (int)battLevel);
             C2D_Text tbp; C2D_TextBufClear(textBuf);
             C2D_TextParse(&tbp, textBuf, battPct); C2D_TextOptimize(&tbp);
             float bpw,bph; C2D_TextGetDimensions(&tbp,0.38f,0.38f,&bpw,&bph);
@@ -1616,7 +1852,7 @@ int main() {
             rx -= bpw + 3.f;
 
             // Icono de bateria: nivel + rayo superpuesto si esta cargando
-            int bi = battLevel > 0 ? battLevel - 1 : 0;  // 0-4 = niveles 1-5
+            int bi = (int)battLevel / 20; if (bi > 4) bi = 4;  // 0-100% → icono 0-4
             if (icBatt[bi].ok) {
                 C2D_DrawImageAt(icBatt[bi].img, rx - 20.f, 2.f, 0.5f, nullptr, 1.f, 1.f);
                 if (battCharging && icBatt[5].ok)
@@ -1817,10 +2053,10 @@ int main() {
                                    plColW - PL_SB_W - 6.f, 0.38f, cDim.abgr());
             }
 
-            // Seccion derecha: nombre playlist activa + conteo + boton jump
+            // Seccion derecha: nombre playlist activa + conteo + botones
             float sepX = plColW + (plColW > 1.f ? SEP_COL_W : 0.f);
             float hdrTextX = sepX + 4.f;
-            float hdrTextW = JUMP_X - hdrTextX - 4.f;
+            float hdrTextW = SRCH_X - hdrTextX - 4.f;   // deja espacio para lupa + jump
             if (haveMusic && activePlIdx >= 0) {
                 const PlaylistEntry* ape = catalog.at(activePlIdx);
                 if (ape) {
@@ -1832,6 +2068,22 @@ int main() {
                                        ape->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
                                                         : cText.abgr());
                 }
+            }
+
+            // Boton busqueda (lupa)
+            {
+                bool srchHit = (tzActive == TZone::SearchBtn);
+                bool srchOn  = (songMenuState == SongMenuState::Search);
+                u32 srchBg = srchHit ? cAccent.abgr()
+                           : srchOn  ? C2D_Color32(0x20,0x38,0x36,0xFF)
+                                     : 0xFF252535;
+                drawRoundRect(SRCH_X, SRCH_Y, 0.3f, SRCH_W, SRCH_H, 3.f, srchBg);
+                // Icono lupa: circulo exterior + circulo interior (para crear un aro) + mango
+                u32 iCol = (srchHit || srchOn) ? 0xFF101018 : cText.abgr();
+                float scx = SRCH_X + 6.5f, scy = SRCH_Y + 5.5f;
+                C2D_DrawCircleSolid(scx, scy, 0.4f, 3.8f, iCol);
+                C2D_DrawCircleSolid(scx, scy, 0.41f, 2.3f, srchBg);   // vaciado interior
+                C2D_DrawRectSolid(scx+1.5f, scy+2.5f, 0.4f, 2.f, 4.5f, iCol);  // mango
             }
 
             // Boton jump en el header
@@ -2222,6 +2474,81 @@ int main() {
                 uiDrawTextEllipsis(textBuf, "Cancelar", 30.f, 215.f, 260.f,
                                    0.42f, cDim.abgr(), 0.74f);
 
+            } else if (songMenuState == SongMenuState::Search) {
+                // ---- Modal de busqueda ----
+                drawRoundRectBorder(8.f, 5.f, 0.72f, 304.f, 228.f, 6.f,
+                    C2D_Color32(0x10,0x10,0x22,0xFF), cAccent.abgr(), 1.5f);
+
+                // Cabecera: query + boton cerrar
+                char qHdr[80];
+                snprintf(qHdr, sizeof(qHdr), "Buscar: %s", searchQuery.c_str());
+                uiDrawTextEllipsis(textBuf, qHdr, 18.f, 10.f, 258.f, 0.42f, cText.abgr(), 0.74f);
+
+                bool closePr = (tzModalBtn == 200);
+                drawRoundRect(291.f, 7.f, 0.73f, 16.f, 16.f, 3.f,
+                    closePr ? C2D_Color32(0x60,0x20,0x30,0xFF)
+                            : C2D_Color32(0x30,0x18,0x28,0xFF));
+                {
+                    C2D_Text xt; C2D_TextBufClear(textBuf);
+                    C2D_TextParse(&xt, textBuf, "X"); C2D_TextOptimize(&xt);
+                    float xw=0,xh=0; C2D_TextGetDimensions(&xt,0.40f,0.40f,&xw,&xh);
+                    C2D_DrawText(&xt, C2D_WithColor,
+                        291.f+(16.f-xw)*0.5f, 7.f+(16.f-xh)*0.5f, 0.74f,
+                        0.40f, 0.40f, cDim.abgr());
+                }
+                C2D_DrawRectSolid(13.f, 25.f, 0.73f, 294.f, 1.f, cSepLine);
+
+                // Lista de resultados (8 filas de 22px, y=26..202)
+                int srchTotal = (int)searchResults.size();
+                int srchInt   = (int)searchScrollF;
+                const int SRCH_ROWS = 8;
+
+                for (int row = 0; row < SRCH_ROWS; ++row) {
+                    int sidx = srchInt + row;
+                    if (sidx >= srchTotal) break;
+                    size_t orderIdx = (size_t)searchResults[(size_t)sidx];
+                    const Track* ts = pl.trackAtOrder(orderIdx);
+                    if (!ts) break;
+
+                    float ly2 = 26.f + row * 22.f;
+                    bool isPlay = haveMusic && (orderIdx == (size_t)pl.currentOrderIndex());
+                    bool isPr   = (tzModalBtn == row + 20);
+                    bool isSel  = (sidx == searchCursor);
+
+                    if (isPlay)
+                        drawRoundRect(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f, cRowHlSong);
+                    else if (isPr)
+                        drawRoundRect(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f,
+                            C2D_Color32(0x25,0x38,0x37,0xFF));
+                    else if (isSel)
+                        drawRoundRectBorder(14.f, ly2+1.f, 0.73f, 280.f, 20.f, 3.f,
+                            C2D_Color32(0x18,0x28,0x28,0xFF), cAccent.abgr(), 1.5f);
+
+                    // Titulo + artista en una linea: "Titulo - Artista"
+                    std::string rowLine = ts->title;
+                    if (!ts->artist.empty()) rowLine += " - " + ts->artist;
+                    u32 rowCol = isPlay ? cAccent.abgr() : cText.abgr();
+                    uiDrawTextEllipsis(textBuf, rowLine, 20.f, ly2+5.f,
+                                       272.f, 0.42f, rowCol, 0.74f);
+                }
+
+                // Scrollbar
+                drawScrollbar(297.f, 26.f, 0.73f, 5.f, 176.f,
+                              searchScrollF, srchTotal, SRCH_ROWS,
+                              cSepLine, cAccent.abgr());
+
+                // Pie: conteo + instruccion
+                C2D_DrawRectSolid(13.f, 202.f, 0.73f, 294.f, 1.f, cSepLine);
+                char cntBuf[72];
+                snprintf(cntBuf, sizeof(cntBuf), "%d resultado%s   B=cerrar",
+                         srchTotal, srchTotal == 1 ? "" : "s");
+                uiDrawTextEllipsis(textBuf, cntBuf, 18.f, 207.f, 280.f,
+                                   0.38f, cDim.abgr(), 0.74f);
+                if (srchTotal == 0) {
+                    uiDrawTextEllipsis(textBuf, "Sin coincidencias", 30.f, 100.f,
+                                       260.f, 0.44f, cDim.abgr(), 0.74f);
+                }
+
             } else { // Loading
                 // Pantalla de carga — se muestra mientras el CPU hace I/O
                 C2D_DrawRectSolid(0, 0, 0.7f, 320.f, 240.f, C2D_Color32(0,0,0,220));
@@ -2269,8 +2596,10 @@ int main() {
     // -- Limpieza --
     g_coverJob.running.store(false);
     g_durJob.running.store(false);
-    if (coverThread) { threadJoin(coverThread, U64_MAX); threadFree(coverThread); }
+    g_metaJob.running.store(false);
+    if (coverThread)    { threadJoin(coverThread,    U64_MAX); threadFree(coverThread); }
     if (durationThread) { threadJoin(durationThread, U64_MAX); threadFree(durationThread); }
+    if (metaThread)     { threadJoin(metaThread,     U64_MAX); threadFree(metaThread); }
 
     btnBar.free();
     for (int i = 0; i < 6; ++i) icBatt[i].free();
@@ -2284,6 +2613,8 @@ int main() {
     catalog.clear();
     audio.exit();
     mpg123_exit();
+    dspExit();
+    mcuHwcExit();
     ptmuExit();
     aptSetSleepAllowed(true);
     C2D_TextBufDelete(textBuf);

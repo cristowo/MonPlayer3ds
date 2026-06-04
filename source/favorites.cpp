@@ -3,8 +3,8 @@
 #include <cstring>
 #include <sys/stat.h>
 
-const char* FavoritesDB::FILE_PATH = "sdmc:/music3ds/favorites.txt";
-const char* FavoritesDB::BASE_PATH = "sdmc:/music3ds/playlists/";
+const char* FavoritesDB::FILE_PATH = "sdmc:/3ds/MonPlayer3ds/favorites.txt";
+const char* FavoritesDB::BASE_PATH = "sdmc:/3ds/MonPlayer3ds/playlists/";
 
 std::string FavoritesDB::pathToKey(const std::string& fullPath) {
     size_t baseLen = strlen(BASE_PATH);

@@ -30,7 +30,7 @@
 // ------------------------------------------------------------------
 
 static constexpr int    IMPL_WAVEBUFS = 3;
-static constexpr size_t IMPL_SAMPLES  = 16 * 1024;
+static constexpr size_t IMPL_SAMPLES  = 8 * 1024;  // ~91ms por buffer a 44.1kHz
 
 #ifdef HAVE_FLAC
 static constexpr size_t kFlacRingCap  = 65536; // int16_t samples (128 KB)
@@ -61,6 +61,43 @@ struct WavState {
     size_t convBufCap = 0;
 };
 
+// ------------------------------------------------------------------
+// Ecualizador: filtros biquad peaking — debe ir ANTES de struct Impl
+// ------------------------------------------------------------------
+struct Biquad {
+    float b0=1,b1=0,b2=0,a1=0,a2=0;
+    float x1=0,x2=0,y1=0,y2=0;
+    float process(float x) noexcept {
+        float y = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2;
+        x2=x1; x1=x; y2=y1; y1=y; return y;
+    }
+    void setFlat()  { b0=1;b1=b2=a1=a2=0;x1=x2=y1=y2=0; }
+    void setPeaking(float freq, float fs, float dBGain, float Q=1.4f) {
+        if (fabsf(dBGain) < 0.1f) { setFlat(); return; }
+        float A  = powf(10.f, dBGain/40.f);
+        float w0 = 2.f*3.14159265f*freq/fs;
+        float al = sinf(w0)/(2.f*Q);
+        float cw = cosf(w0);
+        float a0 = 1.f + al/A;
+        b0=(1.f+al*A)/a0; b1=(-2.f*cw)/a0; b2=(1.f-al*A)/a0;
+        a1=(-2.f*cw)/a0;  a2=(1.f-al/A)/a0;
+        x1=x2=y1=y2=0;
+    }
+};
+
+static constexpr float kEqFreqs[5] = {60.f,250.f,1000.f,4000.f,12000.f};
+static const float kPresetGains[6][5] = {
+    { 0, 0, 0, 0, 0 },      // 0: Plano
+    { 6, 4, 0,-1,-2 },      // 1: Bajos
+    {-2, 0, 0, 3, 6 },      // 2: Agudos
+    { 5, 3,-2, 3, 5 },      // 3: V-Shape
+    { 3, 2, 0, 0, 2 },      // 4: Clasico
+    {-1, 3, 6, 3,-1 },      // 5: Pop
+};
+static const char* kPresetNames[6] = {
+    "Plano","Bajos","Agudos","V-Shape","Clasico","Pop"
+};
+
 // ---- Impl completo ------------------------------------------------
 struct Impl {
     ndspWaveBuf waveBufs[IMPL_WAVEBUFS];
@@ -68,6 +105,9 @@ struct Impl {
 
     FmtType fmt = FmtType::None;
     bool    decoderOpen = false;
+    int     bitrateKbps = 0;
+    Biquad  eq[5][2];       // 5 bandas × 2 canales (L/R)
+    int     eqPreset = 0;   // preset activo (0=Plano)
 
     mpg123_handle* mh = nullptr;   // MP3: reutilizado entre pistas
 
@@ -82,6 +122,11 @@ struct Impl {
 #endif
     WavState  wav;
 };
+
+const char* AudioEngine::eqPresetName(int p) {
+    if (p < 0 || p >= kEqPresets) return "?";
+    return kPresetNames[p];
+}
 
 static Impl* I(void* p) { return reinterpret_cast<Impl*>(p); }
 
@@ -107,6 +152,25 @@ static FmtType detectFormat(const std::string& path) {
 #endif
 #ifdef HAVE_FLAC
     if (ends(".flac")) return FmtType::Flac;
+#endif
+    // Extension desconocida: intentar por magic bytes (max 36 bytes)
+    uint8_t hdr[36] = {};
+    FILE* mf = fopen(path.c_str(), "rb");
+    if (!mf) return FmtType::None;
+    size_t mn = fread(hdr, 1, sizeof(hdr), mf);
+    fclose(mf);
+    if (mn >= 3 && memcmp(hdr, "ID3", 3) == 0) return FmtType::Mp3;
+    if (mn >= 2 && hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0) return FmtType::Mp3;
+    if (mn >= 4 && memcmp(hdr, "RIFF", 4) == 0) return FmtType::Wav;
+#ifdef HAVE_FLAC
+    if (mn >= 4 && memcmp(hdr, "fLaC", 4) == 0) return FmtType::Flac;
+#endif
+#ifdef HAVE_OPUS
+    if (mn >= 36 && memcmp(hdr, "OggS", 4) == 0 && memcmp(hdr+28, "OpusHead", 8) == 0)
+        return FmtType::Opus;
+#endif
+#ifdef HAVE_VORBIS
+    if (mn >= 4 && memcmp(hdr, "OggS", 4) == 0) return FmtType::Ogg;
 #endif
     return FmtType::None;
 }
@@ -261,6 +325,7 @@ static bool openTrack(Impl* impl, const std::string& path,
     FmtType fmt = detectFormat(path);
     if (fmt == FmtType::None) return false;
     impl->fmt = fmt;
+    impl->bitrateKbps = 0;
     outChannels = 2;
     outDuration = 0.0;
 
@@ -294,6 +359,10 @@ static bool openTrack(Impl* impl, const std::string& path,
         }
         outRate = (int)rate;
         impl->decoderOpen = true;
+        // Leer bitrate (CBR exacto, VBR = frame actual)
+        { struct mpg123_frameinfo fi;
+          if (mpg123_info(impl->mh, &fi) == MPG123_OK && fi.bitrate > 0)
+              impl->bitrateKbps = fi.bitrate; }
         return true;
     }
 
@@ -658,9 +727,30 @@ void AudioEngine::exit() {
 bool AudioEngine::play(const std::string& path) {
     LightLock_Lock(&lock_);
     pendingPath_ = path;
-    changeRequested_.store(true);
+    nextPath_.clear();   // cancelar cualquier pre-carga pendiente
     LightLock_Unlock(&lock_);
+    changeRequested_.store(true);
     return true;
+}
+
+void AudioEngine::setNext(const std::string& path) {
+    LightLock_Lock(&lock_);
+    nextPath_ = path;
+    LightLock_Unlock(&lock_);
+}
+
+void AudioEngine::cycleEqPreset() {
+    int next = (eqPresetIdx_.load() + 1) % kEqPresets;
+    eqPresetIdx_.store(next);
+    // Los coeficientes se recalculan en el hilo de audio en la proxima iteracion
+}
+
+void AudioEngine::setGain(float dB) {
+    float linear = (dB == 0.0f) ? 1.0f : powf(10.0f, dB / 20.0f);
+    linear = (linear < 0.001f) ? 0.001f : (linear > 4.0f ? 4.0f : linear);
+    float mix[12]; memset(mix, 0, sizeof(mix));
+    mix[0] = mix[1] = linear;
+    ndspChnSetMix(kChannel, mix);
 }
 
 void AudioEngine::stop() { stopRequested_.store(true); }
@@ -706,6 +796,7 @@ void AudioEngine::run() {
                 ndspChnSetRate(kChannel, (float)sr);
                 samplesPlayed_.store(0);
                 duration_.store(dur);
+                bitrateKbps_.store(impl->bitrateKbps);
                 finished_.store(false);
                 paused_.store(false);
                 ndspChnSetPaused(kChannel, false);
@@ -750,6 +841,36 @@ void AudioEngine::run() {
 
             if (doneBytes > 0) {
                 size_t frames = doneBytes / (2 * sizeof(int16_t));
+
+                // Actualizar preset del EQ si cambio (main thread lo solicita)
+                int reqPreset = eqPresetIdx_.load();
+                if (reqPreset != impl->eqPreset) {
+                    impl->eqPreset = reqPreset;
+                    float sr = (float)sampleRate_.load();
+                    for (int b = 0; b < 5; ++b)
+                        for (int ch = 0; ch < 2; ++ch)
+                            impl->eq[b][ch].setPeaking(kEqFreqs[b], sr,
+                                                       kPresetGains[reqPreset][b]);
+                }
+
+                // Aplicar EQ (solo si no es Plano)
+                if (impl->eqPreset != 0) {
+                    size_t nsamp = frames * 2;
+                    for (size_t s = 0; s < nsamp; s += 2) {
+                        float L = dst[s]   / 32768.f;
+                        float R = dst[s+1] / 32768.f;
+                        for (int b = 0; b < 5; ++b) {
+                            L = impl->eq[b][0].process(L);
+                            R = impl->eq[b][1].process(R);
+                        }
+                        L = L < -1.f ? -1.f : (L > 1.f ? 1.f : L);
+                        R = R < -1.f ? -1.f : (R > 1.f ? 1.f : R);
+                        dst[s]   = (int16_t)(L * 32767.f);
+                        dst[s+1] = (int16_t)(R * 32767.f);
+                    }
+                }
+
+                // RMS para el visualizador
                 double acc = 0; size_t n = frames * 2;
                 for (size_t s = 0; s < n; s += 16) {
                     double v = dst[s] / 32768.0; acc += v * v;
@@ -771,7 +892,31 @@ void AudioEngine::run() {
             bool anyPlaying = false;
             for (int i = 0; i < IMPL_WAVEBUFS; ++i)
                 if (impl->waveBufs[i].status != NDSP_WBUF_DONE) anyPlaying = true;
-            if (!anyPlaying) { level_.store(0.0f); hasTrack_.store(false); }
+            if (!anyPlaying) {
+                // Intentar transicion gapless si hay siguiente pista pre-cargada
+                LightLock_Lock(&lock_);
+                std::string nxt = nextPath_;
+                nextPath_.clear();
+                LightLock_Unlock(&lock_);
+
+                if (!nxt.empty()) {
+                    int nsr = 44100, nch = 2; double ndur = 0.0;
+                    if (openTrack(impl, nxt, nsr, nch, ndur)) {
+                        ndspChnSetRate(kChannel, (float)nsr);
+                        sampleRate_.store(nsr); channels_.store(nch);
+                        samplesPlayed_.store(0); duration_.store(ndur);
+                        bitrateKbps_.store(impl->bitrateKbps);
+                        finished_.store(false); hasTrack_.store(true);
+                        for (int i = 0; i < IMPL_WAVEBUFS; ++i)
+                            impl->waveBufs[i].status = NDSP_WBUF_DONE;
+                        trackSwitched_.store(true);  // avisar al hilo principal
+                    } else {
+                        level_.store(0.0f); hasTrack_.store(false);
+                    }
+                } else {
+                    level_.store(0.0f); hasTrack_.store(false);
+                }
+            }
         }
 
         svcSleepThread((didWork ? 2 : 8) * 1000000LL);

@@ -1,0 +1,119 @@
+#pragma once
+#include <3ds.h>
+#include <citro2d.h>
+#include <vector>
+#include "playlist.h"
+#include "playlist_catalog.h"
+#include "image_loader.h"
+
+// -----------------------------------------------------------------------
+// ui_tab_playlists — Pestaña "Playlists" (pantalla inferior, y=24..240).
+//
+// Tiene dos sub-vistas que se alternan:
+//
+//   Sub-vista A — Lista de canciones del playlist visible (viewPl):
+//     Header: [···] nombre_playlist [🔍] [>|]
+//     Lista de tracks con scroll (touch + D-pad ↑↓).
+//     Track activo resaltado. Tocar una cancion la reproduce.
+//
+//   Sub-vista B — Catalogo de todos los playlists:
+//     Lista de entradas de PlaylistCatalog con scroll.
+//     Tocar una entrada carga ese playlist en sub-vista A.
+//
+// uiTabPlaylistsUpdate() procesa input y devuelve TabPlaylistsResult.
+// uiTabPlaylistsDraw()   dibuja la sub-vista activa.
+// Ambas se llaman desde main.cpp en cada frame cuando la pestaña esta activa.
+// -----------------------------------------------------------------------
+
+// Estado interno de la pestaña.
+struct TabPlaylistsState {
+    int   subView       = 0;     // 0=lista canciones, 1=catalogo playlists
+
+    // Sub-vista A (lista de canciones)
+    float songScrollF   = 0.f;
+    float songScrollV   = 0.f;
+    int   songCursor    = 0;     // fila resaltada con D-pad
+
+    // Sub-vista B (catalogo)
+    float catScrollF    = 0.f;
+    float catScrollV    = 0.f;
+    int   catCursor     = 0;
+
+    // Busqueda (modal superpuesto en sub-vista A)
+    bool  searchOpen    = false;
+    std::string searchQuery;
+    std::vector<int> searchResults;  // indices de orden en viewPl que coinciden
+    float searchScrollF = 0.f;
+    int   searchCursor  = 0;
+
+    // Touch
+    bool  touchMoved    = false;
+    float touchStartY   = 0.f;
+    float touchLastY    = 0.f;
+    float touchVelocity = 0.f;
+    int   touchStartRow = -1;    // fila tocada al inicio del gesto
+    enum class TouchZone { None, SongList, SongSB, CatList, CatSB,
+                           BtnBack, BtnSearch, BtnJump } touchZone = TouchZone::None;
+};
+
+// Colores del tema para esta pestaña.
+struct PlaylistsColors {
+    u32 bg;
+    u32 panel;     // fondo header y fondo busqueda
+    u32 sep;
+    u32 text;
+    u32 dim;
+    u32 accent;
+    u32 rowActive; // fondo fila cancion actual
+    u32 rowCursor; // borde fila cursor D-pad
+};
+
+// Acciones solicitadas al main.
+struct TabPlaylistsResult {
+    bool     openCatalogEntry = false; // abrir playlist del catalogo
+    int      catalogIdx       = -1;    // indice de catalog.at() a abrir
+    bool     playSong         = false; // reproducir cancion de viewPl
+    int      songOrderIdx     = -1;    // indice de orden en viewPl
+    bool     jumpToCurrent    = false; // centrar en la cancion actual
+    bool     openSearch       = false; // abrir teclado de sistema
+};
+
+// Procesa input. viewPlSize se usa para clamping de scroll.
+//   st          — estado interno.
+//   kDown       — teclas recien pulsadas.
+//   touch       — posicion tactil.
+//   tJustP/R/A  — gestion del toque.
+//   viewPlSize  — numero de tracks en viewPl (para bounds check).
+//   catSize     — numero de entradas en el catalogo.
+//   curSongRow  — fila del track actual en viewPl (-1 si no esta).
+TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState&      st,
+                                        u32                     kDown,
+                                        touchPosition           touch,
+                                        bool                    tJustPressed,
+                                        bool                    tJustReleased,
+                                        bool                    tActive,
+                                        int                     viewPlSize,
+                                        int                     catSize,
+                                        int                     curSongRow);
+
+// Dibuja la sub-vista activa.
+//   buf           — TextBuf compartido.
+//   st            — estado interno.
+//   col           — colores.
+//   viewPl        — playlist visible (sub-vista A).
+//   catalog       — catalogo de playlists (sub-vista B).
+//   curSongPath   — ruta de la cancion en reproduccion (para resaltar fila).
+//   activePlIdx   — indice del playlist que reproduce (resaltado en catalogo).
+//   likedCache    — vector<bool> por order-index indicando si esta en favoritos.
+//   showFilename  — mostrar nombre de archivo en lugar de tag.
+//   clockSec      — para marquee del nombre de cancion activo.
+void uiTabPlaylistsDraw(C2D_TextBuf              buf,
+                        const TabPlaylistsState& st,
+                        const PlaylistsColors&   col,
+                        const Playlist&          viewPl,
+                        const PlaylistCatalog&   catalog,
+                        const std::string&       curSongPath,
+                        int                      activePlIdx,
+                        const std::vector<bool>& likedCache,
+                        bool                     showFilename,
+                        float                    clockSec);

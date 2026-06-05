@@ -9,10 +9,12 @@
 // cuadricula del selector.
 
 struct PlaylistEntry {
-    std::string folder;           // nombre de la carpeta (vacio para favoritos)
-    int trackCount = 0;           // cuantos MP3/audio contiene
+    std::string folder;           // nombre de la carpeta (vacio para favoritos/m3u)
+    std::string m3uFile;          // nombre del archivo .m3u (vacio si es carpeta)
+    int trackCount = 0;           // cuantos tracks contiene
     LoadedImage icon;             // icon.png cargado (icon.ok == false si no hay)
     bool isFavorites = false;     // true solo para la entrada especial de favoritos
+    bool isM3U      = false;      // true si la fuente es un archivo .m3u
     bool hasIcon() const { return icon.ok; }
 };
 

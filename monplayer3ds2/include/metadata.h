@@ -1,0 +1,45 @@
+#pragma once
+#include <string>
+#include <vector>
+#include <cstdint>
+
+// Lee metadatos de archivos de audio. Soporta ID3v2 (MP3/WAV), Vorbis
+// comments (OGG/Opus) y FLAC metadata. Devuelve titulo, artista, album
+// (UTF-8) y, opcionalmente, los bytes de la caratula embebida.
+//
+// Cada funcion abre un handle propio de corta vida para no interferir
+// con el hilo de audio.
+
+struct TrackMeta {
+    std::string title;     // vacio si no hay tag -> el caller usa el nombre de archivo
+    std::string artist;
+    std::string album;
+    float replayGainDb = 0.0f; // REPLAYGAIN_TRACK_GAIN en dB (0 = sin ajuste)
+    bool hasTags = false;
+
+    // Caratula embebida (si se pidio leerla). Formato original (JPEG/PNG).
+    std::vector<uint8_t> coverData;
+    std::string coverMime;     // "image/jpeg", "image/png", ...
+    bool hasCover() const { return !coverData.empty(); }
+};
+
+// Lee solo los textos (rapido). loadCover=true tambien extrae la caratula.
+TrackMeta readTrackMeta(const std::string& path, bool loadCover);
+
+// Titulo/artista/album finales usando filename como ultimo recurso.
+void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem);
+
+// Duracion en segundos (0 si no se pudo estimar). Abre el archivo brevemente
+// y usa mpg123_length / bitrate sin escanear el MP3 completo.
+int readTrackDurationSec(const std::string& path);
+
+// Lee SOLO titulo/artista/album de forma rapida (~1ms/archivo en SD).
+// Despacha por extension: ID3v2 para MP3/WAV, Vorbis comments para OGG/Opus,
+// metadata FLAC para .flac. Siempre rapido: no escanea el archivo completo.
+TrackMeta readTrackMetaText(const std::string& path);
+
+// Extrae SOLO la caratula, parseando el tag ID3v2 a mano leyendo unos pocos
+// KB del inicio del archivo. No usa mpg123 ni escanea: es casi instantaneo,
+// muchisimo mas rapido que readTrackMeta(path, true) en hardware lento.
+// Devuelve los bytes de la imagen (JPEG/PNG) o un vector vacio si no hay.
+std::vector<uint8_t> readCoverFast(const std::string& path);

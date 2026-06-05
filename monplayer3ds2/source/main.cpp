@@ -1,0 +1,1302 @@
+// -----------------------------------------------------------------------
+// MonPlayer3DS v2 — main.cpp
+//
+// Gestiona el ciclo de vida de la aplicacion:
+//   - Inicializacion de hardware (citro2d, NDSP, PTMU, MCUHWC)
+//   - Sistemas de datos: PlaylistCatalog, Playlist (pl + viewPl), FavoritesDB
+//   - Hilos de fondo: caratula, metadatos, duraciones (misma arquitectura que v1)
+//   - Lambdas: openPlaylist, playFromView, scans de metadata y duracion
+//   - Sistema de 3 pestanas (TAB_PLAYER / TAB_PLAYLISTS / TAB_SETTINGS)
+//   - Bucle principal: input → update de pestana → draw
+//   - Comportamiento de auriculares y tapa (6 casos documentados)
+//   - Sesion persistente (session.txt)
+// -----------------------------------------------------------------------
+
+#include <3ds.h>
+#include <citro2d.h>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <atomic>
+#include <time.h>
+#include <sys/stat.h>
+#include <cstring>
+
+// Modulos reutilizados de v1
+#include "theme.h"
+#include "playlist.h"
+#include "audio.h"
+#include "playlist_catalog.h"
+#include "image_loader.h"
+#include "metadata.h"      // readCoverFast, readTrackMetaText, readTrackDurationSec, applyTrackMetaDefaults
+#include "ui_common.h"     // uiDrawTextEllipsis, uiDrawRoundRect, uiDrawRoundRectBorder, uiSnapCoord
+#include "ui_theme_editor.h"  // teInit, teUpdate, teSave, teDrawTop, teDrawBot
+#include "favorites.h"     // FavoritesDB
+#include <mpg123.h>
+
+// Modulos nuevos de v2
+#include "ui_top.h"
+#include "ui_tab_player.h"
+#include "ui_tab_playlists.h"
+#include "ui_tab_settings.h"
+
+// -----------------------------------------------------------------------
+// Constantes de la interfaz
+// -----------------------------------------------------------------------
+static const int TAB_PLAYER    = 0;
+static const int TAB_PLAYLISTS = 1;
+static const int TAB_SETTINGS  = 2;
+
+// Tab bar: 3 pestanas de igual ancho en y=0..24 de la pantalla inferior
+static const float TABBAR_H   = 24.f;
+static const float TABBAR_W   = 320.f / 3.f;   // ~106.7px por pestana
+
+// -----------------------------------------------------------------------
+// Logger de errores a SD (reutilizado de v1)
+// -----------------------------------------------------------------------
+static void logErr(const char* msg) {
+    FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+    if (!lf) return;
+    time_t t = time(nullptr);
+    struct tm* tm = localtime(&t);
+    fprintf(lf, "[%04d-%02d-%02d %02d:%02d:%02d] v2: %s\n",
+            tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday,
+            tm->tm_hour, tm->tm_min, tm->tm_sec, msg);
+    fclose(lf);
+}
+
+// Historial: guarda las ultimas 50 canciones escuchadas en history.txt
+// Llamado en main cada vez que cambia la pista activa (via ReplayGain track).
+static void logHistory(const std::string& title, const std::string& artist,
+                       const std::string& path) {
+    static const char* kHist = "sdmc:/3ds/MonPlayer3ds/history.txt";
+    std::vector<std::string> lines;
+    FILE* fr = fopen(kHist, "r");
+    if (fr) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), fr) && lines.size() < 49) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]='\0';
+            if (n > 0) lines.push_back(buf);
+        }
+        fclose(fr);
+    }
+    char entry[512];
+    snprintf(entry, sizeof(entry), "%s|%s|%s",
+             title.c_str(), artist.c_str(), path.c_str());
+    lines.insert(lines.begin(), entry);
+    FILE* fw = fopen(kHist, "w");
+    if (fw) {
+        for (size_t i = 0; i < lines.size() && i < 50; ++i)
+            fprintf(fw, "%s\n", lines[i].c_str());
+        fclose(fw);
+    }
+}
+
+// -----------------------------------------------------------------------
+// Utilidades de archivo (reutilizadas de v1)
+// -----------------------------------------------------------------------
+
+
+static float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// -----------------------------------------------------------------------
+// Hilos de fondo — misma arquitectura que v1
+// -----------------------------------------------------------------------
+
+// --- Caratula (hilo dedicado) ---
+struct CoverJob {
+    LightLock lock;
+    std::string requestPath;
+    std::atomic<bool> hasRequest{false};
+    DecodedPixels result;
+    std::string resultPath;
+    int diag = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+};
+static CoverJob g_coverJob;
+
+// --- Duraciones (hilo compartido con metadatos) ---
+struct DurationJob {
+    LightLock lock;
+    std::vector<std::string> queue;
+    size_t nextIndex = 0;
+    std::atomic<uint32_t> generation{0};
+    uint32_t workGen = 0;
+    std::string resultPath;
+    int resultSec = 0;
+    uint32_t resultGen = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+};
+static DurationJob g_durJob;
+
+// --- Metadatos (titulo/artista/album/replaygain) ---
+struct MetaJob {
+    LightLock lock;
+    std::vector<std::string> queue;
+    size_t nextIndex = 0;
+    std::atomic<uint32_t> generation{0};
+    uint32_t workGen = 0;
+    std::string resultPath;
+    std::string resultTitle, resultArtist, resultAlbum;
+    float    resultRGain = 0.0f;
+    uint32_t resultGen = 0;
+    std::atomic<bool> resultReady{false};
+    std::atomic<bool> running{true};
+    // El hilo principal lo actualiza cada frame para que el hilo meta
+    // duerma mas tiempo cuando el audio esta sonando (no saturar la SD).
+    std::atomic<bool> audioPlaying{false};
+};
+static MetaJob g_metaJob;
+
+// -----------------------------------------------------------------------
+// Toast (aviso transitorio de 3s — reutilizado de v1)
+// -----------------------------------------------------------------------
+struct Toast {
+    std::string msg;
+    int  timer = 0;   // > 0 mientras visible (~180 frames = 3s a 60fps)
+    bool error = false;
+    void set(const std::string& m, bool err) { msg=m; error=err; timer=180; }
+};
+
+// -----------------------------------------------------------------------
+// Dibuja el tab bar (3 pestanas) en la pantalla inferior.
+// Llamado desde main cada frame antes de dibujar el contenido de la pestana.
+// -----------------------------------------------------------------------
+static void drawTabBar(C2D_TextBuf buf, int activeTab,
+                       u32 bgCol, u32 panelCol, u32 sepCol,
+                       u32 textCol, u32 accentCol) {
+    static const char* kLabels[3] = { "Actual", "Playlists", "Ajustes" };
+    C2D_DrawRectSolid(0, 0, 0.2f, 320.f, TABBAR_H, panelCol);
+    C2D_DrawRectSolid(0, TABBAR_H - 1.f, 0.25f, 320.f, 1.f, sepCol);
+
+    for (int i = 0; i < 3; ++i) {
+        float x = i * TABBAR_W;
+        bool active = (i == activeTab);
+
+        // Fondo de la pestana activa
+        if (active)
+            C2D_DrawRectSolid(x, 0, 0.22f, TABBAR_W, TABBAR_H - 1.f,
+                              bgCol & 0xDDFFFFFF);
+
+        // Linea indicadora en la parte inferior de la pestana activa
+        if (active)
+            C2D_DrawRectSolid(x + 2.f, TABBAR_H - 3.f, 0.26f,
+                              TABBAR_W - 4.f, 2.f, accentCol);
+
+        // Separador vertical entre pestanas
+        if (i > 0)
+            C2D_DrawRectSolid(x, 2.f, 0.23f, 1.f, TABBAR_H - 4.f, sepCol);
+
+        // Etiqueta
+        C2D_Text tx; C2D_TextBufClear(buf);
+        C2D_TextParse(&tx, buf, kLabels[i]); C2D_TextOptimize(&tx);
+        float tw, th; C2D_TextGetDimensions(&tx, 0.40f, 0.40f, &tw, &th);
+        u32 tcol = active ? accentCol : (textCol & 0xAAFFFFFF);
+        C2D_DrawText(&tx, C2D_WithColor,
+                     uiSnapCoord(x + (TABBAR_W - tw) * 0.5f),
+                     uiSnapCoord((TABBAR_H - th) * 0.5f - 1.f),
+                     0.3f, 0.40f, 0.40f, tcol);
+    }
+}
+
+// -----------------------------------------------------------------------
+// Dibuja el toast sobre la pantalla inferior (si hay uno activo).
+// -----------------------------------------------------------------------
+static void drawToast(C2D_TextBuf buf, const Toast& toast) {
+    if (toast.timer <= 0) return;
+    const float bw = 300.f, bh = 26.f;
+    const float bx = (320.f - bw) * 0.5f, by = 208.f;
+    u32 fill = toast.error ? C2D_Color32(0x40,0x12,0x12,0xF0)
+                           : C2D_Color32(0x12,0x32,0x16,0xF0);
+    u32 brd  = toast.error ? C2D_Color32(0xC0,0x40,0x40,0xFF)
+                           : C2D_Color32(0x40,0xC0,0x50,0xFF);
+    uiDrawRoundRectBorder(bx, by, 0.85f, bw, bh, 6.f, fill, brd, 1.5f);
+    uiDrawTextEllipsis(buf, toast.msg,
+                       bx + 12.f, by + 7.f, bw - 24.f,
+                       0.46f, C2D_Color32(0xFF,0xFF,0xFF,0xFF), 0.86f);
+}
+
+// -----------------------------------------------------------------------
+// main
+// -----------------------------------------------------------------------
+int main() {
+    romfsInit();
+    gfxInitDefault();
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+
+    aptSetSleepAllowed(false);
+    osSetSpeedupEnable(true);   // cache L2 + max clock en New 3DS
+    ptmuInit();
+    mcuHwcInit();
+    dspInit();
+
+    C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
+    C3D_RenderTarget* bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    C2D_TextBuf textBuf   = C2D_TextBufNew(1024);
+
+    mpg123_init();
+
+    // -----------------------------------------------------------------------
+    // Carga del tema y ajustes de usuario
+    // -----------------------------------------------------------------------
+    Theme theme;
+    theme.load("default");
+
+    bool showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
+    bool resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
+
+    // Lambda para recargar colores y ajustes tras guardar el tema
+    // Llamada desde el bloque del editor de tema en el bucle principal.
+    auto reloadTheme = [&]() {
+        theme.load("default");
+        showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
+        resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
+    };
+
+    // -----------------------------------------------------------------------
+    // Sistemas de datos
+    // -----------------------------------------------------------------------
+    PlaylistCatalog catalog;
+    catalog.scan();
+
+    FavoritesDB favDB;
+    favDB.load();
+    catalog.setFavoritesCount(favDB.count());
+
+    // pl = playlist de reproduccion (controla el audio)
+    // viewPl = playlist visible en la pestaña Playlists
+    Playlist pl;
+    Playlist viewPl;
+    bool haveMusic     = false;
+    bool haveView      = false;
+    int  activePlIdx   = -1;   // catalog index visible en la lista
+    int  playingPlIdx  = -1;   // catalog index del playlist en reproduccion
+
+    // Cache de liked por order-index de viewPl
+    std::vector<bool> songLikedCache;
+    bool songLikedCacheDirty = true;
+
+    AudioEngine audio;
+    bool audioOk = audio.init();
+    if (!audioOk) logErr("AudioEngine::init() fallo");
+
+    bool shuffle       = false;
+    bool nextPreloaded = false;
+    std::string lastGainPath;   // ultima ruta a la que se aplico ReplayGain
+
+    // -----------------------------------------------------------------------
+    // Sesion persistente (session.txt)
+    // -----------------------------------------------------------------------
+    static const char* kSessionFile = "sdmc:/3ds/MonPlayer3ds/session.txt";
+
+    struct SessionInfo { std::string folder; std::vector<size_t> order; size_t pos = 0; };
+
+    auto loadSession = []() -> SessionInfo {
+        SessionInfo si;
+        FILE* sf = fopen(kSessionFile, "r");
+        if (!sf) return si;
+        char line[8192];
+        while (fgets(line, sizeof(line), sf)) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n-1]=='\n'||line[n-1]=='\r')) line[--n]='\0';
+            if (strncmp(line,"playlist=",9)==0) si.folder = line+9;
+            else if (strncmp(line,"pos=",4)==0)
+                si.pos = (size_t)strtoul(line+4, nullptr, 10);
+            else if (strncmp(line,"order=",6)==0) {
+                char* p = line+6;
+                while (*p) { si.order.push_back((size_t)strtoul(p,&p,10)); if(*p==',')++p; }
+            }
+        }
+        fclose(sf);
+        return si;
+    };
+
+    // Guarda el playlist que esta reproduciendo (pl) para restaurar en la proxima sesion.
+    auto saveSession = [&](const std::string& folder) {
+        FILE* sf = fopen(kSessionFile, "w");
+        if (!sf) return;
+        fprintf(sf, "playlist=%s\n", folder.c_str());
+        fprintf(sf, "pos=%zu\n", pl.currentOrderIndex());
+        const auto& ord = pl.order();
+        if (!ord.empty()) {
+            fprintf(sf, "order=");
+            for (size_t i = 0; i < ord.size(); ++i) {
+                if (i) fputc(',', sf);
+                fprintf(sf, "%zu", ord[i]);
+            }
+            fputc('\n', sf);
+        }
+        fclose(sf);
+    };
+
+    // -----------------------------------------------------------------------
+    // Hilos de fondo — inicio (misma arquitectura que v1)
+    // -----------------------------------------------------------------------
+    LightLock_Init(&g_coverJob.lock);
+    g_coverJob.running.store(true);
+    LightLock_Init(&g_durJob.lock);
+    g_durJob.running.store(true);
+    LightLock_Init(&g_metaJob.lock);
+    g_metaJob.running.store(true);
+
+    // Prioridades: main=0x30, cover=0x31, dur/meta=0x32
+    s32 mainPrio = 0x30;
+    svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
+
+    auto coverThreadFn = +[](void*) {
+        while (g_coverJob.running.load()) {
+            if (g_coverJob.hasRequest.exchange(false)) {
+                LightLock_Lock(&g_coverJob.lock);
+                std::string path = g_coverJob.requestPath;
+                LightLock_Unlock(&g_coverJob.lock);
+                DecodedPixels px; int diag = 0;
+                std::vector<uint8_t> cov = readCoverFast(path);
+                if (cov.empty()) diag = 1;
+                else {
+                    px = decodeImageToPixels(cov.data(), cov.size(), 128);
+                    if (px.ok) applyRoundCornerMask(px, 6.f * (float)px.w / 124.f);
+                    else diag = 2;
+                }
+                LightLock_Lock(&g_coverJob.lock);
+                g_coverJob.result     = std::move(px);
+                g_coverJob.resultPath = path;
+                g_coverJob.diag       = diag;
+                g_coverJob.resultReady.store(true);
+                LightLock_Unlock(&g_coverJob.lock);
+            }
+            svcSleepThread(20 * 1000000LL);
+        }
+    };
+    Thread coverThread = threadCreate(coverThreadFn, nullptr, 32*1024, mainPrio+1, -1, false);
+
+    auto durationThreadFn = +[](void*) {
+        while (g_durJob.running.load()) {
+            std::string path; uint32_t gen = 0; bool work = false;
+            LightLock_Lock(&g_durJob.lock);
+            if (g_durJob.nextIndex < g_durJob.queue.size()) {
+                path = g_durJob.queue[g_durJob.nextIndex++];
+                gen = g_durJob.workGen; work = true;
+            }
+            LightLock_Unlock(&g_durJob.lock);
+            if (work) {
+                if (g_metaJob.audioPlaying.load()) svcSleepThread(40 * 1000000LL);
+                int sec = readTrackDurationSec(path);
+                LightLock_Lock(&g_durJob.lock);
+                if (gen == g_durJob.workGen) {
+                    g_durJob.resultPath = path;
+                    g_durJob.resultSec  = sec;
+                    g_durJob.resultGen  = gen;
+                    g_durJob.resultReady.store(true);
+                }
+                LightLock_Unlock(&g_durJob.lock);
+                svcSleepThread(g_metaJob.audioPlaying.load() ? 35*1000000LL : 4*1000000LL);
+            } else {
+                svcSleepThread(25 * 1000000LL);
+            }
+        }
+    };
+    Thread durationThread = threadCreate(durationThreadFn, nullptr, 32*1024, mainPrio+2, -1, false);
+
+    auto metaThreadFn = +[](void*) {
+        while (g_metaJob.running.load()) {
+            std::string path; uint32_t gen = 0; bool work = false;
+            LightLock_Lock(&g_metaJob.lock);
+            if (g_metaJob.nextIndex < g_metaJob.queue.size()) {
+                path = g_metaJob.queue[g_metaJob.nextIndex++];
+                gen  = g_metaJob.workGen; work = true;
+            }
+            LightLock_Unlock(&g_metaJob.lock);
+            if (work) {
+                if (g_metaJob.audioPlaying.load()) svcSleepThread(35 * 1000000LL);
+                while (g_metaJob.resultReady.load()) svcSleepThread(5 * 1000000LL);
+                size_t sl = path.rfind('/'), dot = path.rfind('.');
+                std::string fn = (sl != std::string::npos) ? path.substr(sl+1) : path;
+                std::string stem = (dot != std::string::npos && dot > sl)
+                                   ? fn.substr(0, fn.size()-(path.size()-dot)) : fn;
+                TrackMeta m = readTrackMetaText(path);
+                applyTrackMetaDefaults(m, stem);
+                LightLock_Lock(&g_metaJob.lock);
+                if (gen == g_metaJob.workGen) {
+                    g_metaJob.resultPath   = path;
+                    g_metaJob.resultTitle  = m.title;
+                    g_metaJob.resultArtist = m.artist;
+                    g_metaJob.resultAlbum  = m.album;
+                    g_metaJob.resultRGain  = m.replayGainDb;
+                    g_metaJob.resultGen    = gen;
+                    g_metaJob.resultReady.store(true);
+                }
+                LightLock_Unlock(&g_metaJob.lock);
+                svcSleepThread(g_metaJob.audioPlaying.load() ? 30*1000000LL : 5*1000000LL);
+            } else {
+                svcSleepThread(25 * 1000000LL);
+            }
+        }
+    };
+    Thread metaThread = threadCreate(metaThreadFn, nullptr, 32*1024, mainPrio+2, -1, false);
+
+    // -----------------------------------------------------------------------
+    // Caratula actual (subida a GPU, liberada al cambiar de pista)
+    // -----------------------------------------------------------------------
+    // Caratula por defecto: se muestra cuando la cancion no tiene cover embebido.
+    LoadedImage defaultCoverImg = loadPngImage(
+        "sdmc:/3ds/MonPlayer3ds/icons/default_cover.png");
+
+    LoadedImage currentCover;
+    std::string coverForPath;
+
+    // Solicita al hilo de caratula que decodifique la imagen de la pista actual.
+    // Solo pide caratula cuando el engine de audio tiene una pista cargada;
+    // evita que un stop() o inicio sin audio vuelva a solicitar la ultima imagen.
+    auto refreshCover = [&]() {
+        const Track* cur = (audioOk && audio.hasTrack()) ? pl.current() : nullptr;
+        std::string path = cur ? cur->path : "";
+        if (path == coverForPath) return;
+        coverForPath = path;
+        currentCover.free();
+        if (!path.empty()) {
+            LightLock_Lock(&g_coverJob.lock);
+            g_coverJob.requestPath = path;
+            LightLock_Unlock(&g_coverJob.lock);
+            g_coverJob.resultReady.store(false);
+            g_coverJob.hasRequest.store(true);
+        }
+    };
+
+    // Sube la caratula decodificada a GPU cuando el hilo de caratula la tiene lista.
+    // DEBE llamarse despues de C3D_FrameBegin (GPU libre para recibir la textura).
+    auto pollCover = [&]() {
+        if (!g_coverJob.resultReady.load()) return;
+        LightLock_Lock(&g_coverJob.lock);
+        DecodedPixels px    = std::move(g_coverJob.result);
+        std::string forPath = g_coverJob.resultPath;
+        g_coverJob.resultReady.store(false);
+        LightLock_Unlock(&g_coverJob.lock);
+        if (forPath == coverForPath && px.ok) {
+            currentCover.free();
+            currentCover = uploadPixelsToGpu(px);
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // Lambdas de scan — solo encolan tracks sin datos en cache
+    // -----------------------------------------------------------------------
+
+    // Encola tracks de pl sin metadata cacheada (title, artist, album).
+    // La pista actual va primero para que su info aparezca cuanto antes.
+    auto startMetaScan = [&]() {
+        if (showFilename) return;  // modo nombre-de-archivo: no leer ID3
+        uint32_t gen = g_metaJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_metaJob.lock);
+        g_metaJob.queue.clear();
+        g_metaJob.nextIndex = 0;
+        g_metaJob.workGen   = gen;
+        const Track* cur = pl.current();
+        if (cur && !cur->metaCached)
+            g_metaJob.queue.push_back(cur->path);
+        for (size_t i = 0; i < pl.size(); ++i) {
+            const Track* t = pl.trackAtIndex(i);
+            if (t && (!cur || t->path != cur->path) && !t->metaCached)
+                g_metaJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_metaJob.lock);
+    };
+
+    // Encola tracks de pl sin duracion cacheada.
+    auto startDurationScan = [&]() {
+        uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_durJob.lock);
+        g_durJob.queue.clear();
+        g_durJob.nextIndex = 0;
+        g_durJob.workGen   = gen;
+        const Track* cur = pl.current();
+        if (cur && cur->durationSec <= 0)
+            g_durJob.queue.push_back(cur->path);
+        for (size_t i = 0; i < pl.size(); ++i) {
+            const Track* t = pl.trackAtIndex(i);
+            if (t && (!cur || t->path != cur->path) && t->durationSec <= 0)
+                g_durJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_durJob.lock);
+    };
+
+    // Versiones para viewPl (cuando se navega a un playlist diferente al que reproduce)
+    auto startViewMetaScan = [&]() {
+        if (showFilename) return;
+        uint32_t gen = g_metaJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_metaJob.lock);
+        g_metaJob.queue.clear();
+        g_metaJob.nextIndex = 0;
+        g_metaJob.workGen   = gen;
+        for (size_t i = 0; i < viewPl.size(); ++i) {
+            const Track* t = viewPl.trackAtIndex(i);
+            if (t && !t->metaCached)
+                g_metaJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_metaJob.lock);
+    };
+
+    auto startViewDurationScan = [&]() {
+        uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_durJob.lock);
+        g_durJob.queue.clear();
+        g_durJob.nextIndex = 0;
+        g_durJob.workGen   = gen;
+        for (size_t i = 0; i < viewPl.size(); ++i) {
+            const Track* t = viewPl.trackAtIndex(i);
+            if (t && t->durationSec <= 0)
+                g_durJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_durJob.lock);
+    };
+
+    // Consume resultados de los hilos y los aplica a pl y viewPl.
+    // Llamado cada frame en el bucle principal.
+    auto pollDurations = [&]() {
+        while (g_durJob.resultReady.load()) {
+            LightLock_Lock(&g_durJob.lock);
+            std::string path = g_durJob.resultPath;
+            int   sec = g_durJob.resultSec;
+            uint32_t gen = g_durJob.resultGen;
+            g_durJob.resultReady.store(false);
+            LightLock_Unlock(&g_durJob.lock);
+            if (gen == g_durJob.workGen && sec > 0) {
+                pl.setDurationForPath(path, sec);
+                viewPl.setDurationForPath(path, sec);
+            }
+        }
+    };
+
+    auto pollMeta = [&]() {
+        while (g_metaJob.resultReady.load()) {
+            LightLock_Lock(&g_metaJob.lock);
+            std::string path   = g_metaJob.resultPath;
+            std::string title  = g_metaJob.resultTitle;
+            std::string artist = g_metaJob.resultArtist;
+            std::string album  = g_metaJob.resultAlbum;
+            float rgain        = g_metaJob.resultRGain;
+            uint32_t gen       = g_metaJob.resultGen;
+            g_metaJob.resultReady.store(false);
+            LightLock_Unlock(&g_metaJob.lock);
+            if (gen == g_metaJob.workGen) {
+                pl.setMetaForPath(path, title, artist, album, rgain);
+                viewPl.setMetaForPath(path, title, artist, album, rgain);
+            }
+        }
+    };
+
+    // Reconstruye el cache de liked para viewPl.
+    // Solo se llama cuando songLikedCacheDirty=true (cambio de playlist o favoritos).
+    auto rebuildLikedCache = [&]() {
+        size_t n = viewPl.size();
+        songLikedCache.assign(n, false);
+        for (size_t i = 0; i < n; ++i) {
+            const Track* t = viewPl.trackAtOrder(i);
+            if (t) songLikedCache[i] = favDB.isLiked(FavoritesDB::pathToKey(t->path));
+        }
+        songLikedCacheDirty = false;
+    };
+
+    // -----------------------------------------------------------------------
+    // Helper: carga una entrada de catalogo en el playlist destino
+    // -----------------------------------------------------------------------
+    auto loadPE = [&](const PlaylistEntry* pe, Playlist& target) -> bool {
+        if (!pe) return false;
+        if (pe->isFavorites) {
+            std::vector<std::string> paths;
+            favDB.buildPaths(paths);
+            return target.loadFromPaths("Favoritos", paths);
+        } else if (pe->isM3U) {
+            return target.loadFromM3U("sdmc:/3ds/MonPlayer3ds/playlists/" + pe->m3uFile);
+        } else {
+            return target.load(pe->folder);
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // openPlaylist: abre un playlist para visualizarlo.
+    // Si no hay audio reproduciendose, tambien lo carga en pl e inicia audio.
+    // Si ya hay audio reproduciendose, solo actualiza viewPl (sin interrumpir).
+    // -----------------------------------------------------------------------
+    auto openPlaylist = [&](size_t i) {
+        const PlaylistEntry* pe = catalog.at(i);
+        if (!pe) return;
+        bool keepAudio = haveMusic && audioOk && audio.hasTrack();
+
+        viewPl.saveMetaCache();
+        haveView    = loadPE(pe, viewPl);
+        activePlIdx = (int)i;
+        songLikedCacheDirty = true;
+        viewPl.setRepeat(Playlist::Repeat::All);
+
+        if (!keepAudio) {
+            pl.saveMetaCache();
+            haveMusic    = loadPE(pe, pl);
+            pl.setRepeat(Playlist::Repeat::All);
+            playingPlIdx = (int)i;
+            startMetaScan();
+            startDurationScan();
+            // No iniciar audio automaticamente: el usuario elige la cancion
+            // tocando una fila en la pestaña Playlists o los controles.
+            haveMusic = false;  // playlist cargado pero sin reproduccion activa
+            if (pe->isFavorites) saveSession("__favorites__");
+            else saveSession(pe->folder);
+        } else {
+            startViewMetaScan();
+            startViewDurationScan();
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // playFromView: reproduce la cancion viewIdx de viewPl.
+    // Si viewPl es distinto a pl, sincroniza pl con viewPl antes.
+    // Declarado despues de que todas las lambdas que captura ya existen.
+    // -----------------------------------------------------------------------
+    auto playFromView = [&](int viewIdx) {
+        if (viewIdx < 0 || viewIdx >= (int)viewPl.size()) return;
+        if (activePlIdx != playingPlIdx) {
+            const PlaylistEntry* pe = (activePlIdx >= 0 && activePlIdx < (int)catalog.size())
+                                      ? catalog.at((size_t)activePlIdx) : nullptr;
+            if (!pe) return;
+            pl.saveMetaCache();
+            haveMusic    = loadPE(pe, pl);
+            pl.setRepeat(viewPl.repeat());
+            pl.setShuffle(shuffle);
+            playingPlIdx = activePlIdx;
+            startMetaScan();
+            startDurationScan();
+            if (pe->isFavorites) saveSession("__favorites__");
+            else saveSession(pe->folder);
+        }
+        const Track* vt = viewPl.trackAtOrder((size_t)viewIdx);
+        if (!vt) return;
+        const std::string& target = vt->path;
+        for (size_t si = 0; si < pl.size(); ++si) {
+            const Track* pt = pl.trackAtOrder(si);
+            if (pt && pt->path == target) {
+                const Track* t = pl.jumpToOrder(si);
+                if (t && audioOk) {
+                    audio.play(t->path);
+                    haveMusic = true;   // el usuario inicio reproduccion explicitamente
+                    refreshCover();
+                    nextPreloaded = false;
+                }
+                return;
+            }
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // Estado de los hilos de UI (una instancia por pestana)
+    // -----------------------------------------------------------------------
+    TabPlayerState    tabPlayer{};
+    TabPlaylistsState tabPlaylists{};
+    TabSettingsState  tabSettings{};
+    ThemeEditorState  teState{};
+
+    int  activeTab   = TAB_PLAYLISTS;  // iniciar en la seleccion de playlists
+    bool inThemeEditor = false;     // true mientras el editor de tema esta abierto
+
+    // -----------------------------------------------------------------------
+    // Estado de la barra de estado superior
+    // -----------------------------------------------------------------------
+    TopStatus topStatus{};
+    topStatus.battLevel = 100;
+    snprintf(topStatus.timeStr, sizeof(topStatus.timeStr), "--:--");
+    snprintf(topStatus.dateStr, sizeof(topStatus.dateStr), "--/--");  // NOLINT
+
+    int battTimer = 0;  // se actualiza cada 180 frames (~3s)
+    int timeTimer = 0;  // se actualiza cada 60 frames (~1s)
+
+    // Auriculares: estado y timer de sondeo (cada 30 frames ~0.5s con tapa abierta)
+    auto checkHeadphone = []() -> bool {
+        bool ins = false;
+        DSP_GetHeadphoneStatus(&ins);
+        return ins;
+    };
+    topStatus.headphone = checkHeadphone();
+    int hpTimer = 0;
+
+    // -----------------------------------------------------------------------
+    // Visualizador de barras
+    // -----------------------------------------------------------------------
+    TopVisualizer vis{};
+    for (int i = 0; i < TopVisualizer::N; ++i) {
+        vis.val[i]   = 0.f;
+        vis.phase[i] = i * (6.2832f / TopVisualizer::N);
+    }
+    float clock = 0.f;
+    const float DT = 1.f / 60.f;
+
+    // -----------------------------------------------------------------------
+    // Touch: gestion con tolerancia a microcortes (igual que v1)
+    // -----------------------------------------------------------------------
+    bool touchActivePrev   = false;
+    int  touchReleaseGrace = 0;
+
+    // -----------------------------------------------------------------------
+    // Toast
+    // -----------------------------------------------------------------------
+    Toast toast{};
+
+    // -----------------------------------------------------------------------
+    // Restaurar sesion: cargar la vista del ultimo playlist pero NO iniciar
+    // audio. El usuario elige explicitamente que reproducir.
+    // -----------------------------------------------------------------------
+    {
+        SessionInfo si = loadSession();
+        if (!si.folder.empty()) {
+            for (int i = 0; i < (int)catalog.size(); ++i) {
+                const PlaylistEntry* pe = catalog.at((size_t)i);
+                if (!pe) continue;
+                bool match = pe->isFavorites ? (si.folder == "__favorites__")
+                                             : (pe->folder == si.folder);
+                if (match) {
+                    viewPl.saveMetaCache();
+                    haveView    = loadPE(pe, viewPl);
+                    activePlIdx = i;
+                    viewPl.setRepeat(Playlist::Repeat::All);
+                    songLikedCacheDirty = true;
+                    startViewMetaScan();
+                    startViewDurationScan();
+                    break;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // BUCLE PRINCIPAL
+    // -----------------------------------------------------------------------
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kDown = hidKeysDown();
+        u32 kHeld = hidKeysHeld();
+
+        if ((kDown & KEY_START) && !inThemeEditor) break;
+
+        // ---- L/R: anterior/siguiente incluso con tapa cerrada ----
+        if (haveMusic) {
+            if (kDown & KEY_R) {
+                const Track* t = pl.next();
+                if (t && audioOk) audio.play(t->path);
+                refreshCover(); nextPreloaded = false;
+            }
+            if (kDown & KEY_L) {
+                const Track* t = pl.prev();
+                if (t && audioOk) audio.play(t->path);
+                refreshCover(); nextPreloaded = false;
+            }
+        }
+
+        // ---- Deteccion de tapa ----
+        u8 shellState = 1;
+        PTMU_GetShellState(&shellState);
+        bool lidClosed = (shellState == 0);
+
+        if (lidClosed) {
+            bool hp = checkHeadphone();
+
+            // Caso 1: tapa cerrada + sin auriculares → pausar
+            // Caso 2: tapa cerrada + auriculares → seguir reproduciendo
+            // Caso 3: tapa cerrada + auriculares → se desconectan → pausar
+            if (audioOk && !hp && !audio.isPaused())
+                audio.togglePause();
+
+            // Caso 6: tapa cerrada + se conectan auriculares (estaba pausado)
+            // Solo reanudar si la opcion "resumeOnHeadphone" esta activa
+            if (audioOk && hp && !topStatus.headphone && audio.isPaused() && resumeOnHeadphone)
+                audio.togglePause();
+
+            topStatus.headphone = hp;
+
+            // Avanzar pista si termino (en background)
+            if (audioOk && audio.finished()) {
+                audio.clearFinished();
+                const Track* t = pl.next();
+                if (t) audio.play(t->path);
+            }
+            // Gapless en lid-closed
+            if (audioOk && audio.hasTrack()) {
+                double dur = audio.durationSeconds(), pos = audio.positionSeconds();
+                if (dur > 0.0 && (dur - pos) < 5.0 && !nextPreloaded) {
+                    const Track* nxt = pl.peekNext();
+                    if (nxt) audio.setNext(nxt->path);
+                    nextPreloaded = true;
+                }
+            }
+            if (audioOk && audio.trackSwitched()) {
+                audio.clearTrackSwitched();
+                pl.next();
+                nextPreloaded = false;
+            }
+            g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
+            refreshCover(); pollDurations(); pollMeta();
+            svcSleepThread(50 * 1000000LL);
+            continue;
+        }
+
+        // ---- Tapa abierta: sondeo de auriculares cada 30 frames ----
+        if (++hpTimer >= 30) {
+            hpTimer = 0;
+            bool hp = checkHeadphone();
+
+            // Caso 4: se desconectan auriculares → pausar
+            if (topStatus.headphone && !hp && audioOk && !audio.isPaused())
+                audio.togglePause();
+
+            // Caso 5: se conectan auriculares (tapa abierta, estaba pausado)
+            if (!topStatus.headphone && hp && audioOk && audio.isPaused() && resumeOnHeadphone)
+                audio.togglePause();
+
+            topStatus.headphone = hp;
+        }
+
+        // ---- Gapless: precargar siguiente cuando quedan ~3s ----
+        if (audioOk && haveMusic && audio.hasTrack() && !audio.isPaused()) {
+            double dur = audio.durationSeconds(), pos = audio.positionSeconds();
+            if (dur > 0.0 && (dur - pos) < 3.0 && !nextPreloaded) {
+                const Track* nxt = pl.peekNext();
+                if (nxt) audio.setNext(nxt->path);
+                nextPreloaded = true;
+            } else if (dur <= 0.0 || (dur - pos) >= 3.0) {
+                nextPreloaded = false;
+            }
+        }
+
+        // ---- Gapless: engine cambio de pista automaticamente ----
+        if (audioOk && audio.trackSwitched()) {
+            audio.clearTrackSwitched();
+            const Track* t = pl.next();
+            if (t) { refreshCover(); startDurationScan(); }
+            nextPreloaded = false;
+        }
+
+        // ---- ReplayGain + historial: al detectar cambio de pista ----
+        if (audioOk) {
+            const Track* cur = pl.current();
+            std::string curPath = cur ? cur->path : "";
+            if (curPath != lastGainPath) {
+                audio.setGain(cur ? cur->replayGainDb : 0.f);
+                if (cur) logHistory(cur->title, cur->artist, cur->path);
+                lastGainPath = curPath;
+            }
+        }
+
+        // ---- Audio: pista termino ----
+        if (audioOk && audio.finished()) {
+            audio.clearFinished();
+            const Track* t = pl.next();
+            if (t) { audio.play(t->path); refreshCover(); }
+        }
+
+        g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
+        refreshCover();
+        pollDurations();
+        pollMeta();
+
+        // ---- Estado de audio para UI ----
+        bool  playing  = audioOk && !audio.isPaused() && audio.hasTrack();
+        float trackPos = audioOk ? (float)audio.positionSeconds() : 0.f;
+        float trackLen = audioOk ? (float)audio.durationSeconds() : 0.f;
+        if (trackLen <= 0.f) trackLen = 1.f;
+
+        // Duracion en tiempo real (motor de audio la conoce antes que el scanner)
+        if (audioOk && haveMusic && pl.current() && (int)audio.durationSeconds() > 0)
+            pl.setDurationForPath(pl.current()->path, (int)audio.durationSeconds());
+
+        // ---- Liked cache ----
+        if (songLikedCacheDirty) rebuildLikedCache();
+
+        // ---- Actualizacion periodica de bateria y hora ----
+        if (++battTimer >= 180) {
+            battTimer = 0;
+            MCUHWC_GetBatteryLevel(&topStatus.battLevel);
+            u8 charging = 0;
+            PTMU_GetBatteryChargeState(&charging);
+            topStatus.battCharging = (charging != 0);
+        }
+        if (++timeTimer >= 60) {
+            timeTimer = 0;
+            time_t now = time(nullptr);
+            struct tm* lt = localtime(&now);
+            if (lt) {
+                snprintf(topStatus.timeStr, sizeof(topStatus.timeStr),
+                         "%02d:%02d", lt->tm_hour, lt->tm_min);
+                snprintf(topStatus.dateStr, sizeof(topStatus.dateStr),
+                         "%02d/%02d", lt->tm_mday, lt->tm_mon+1);
+            }
+        }
+
+        // ---- Visualizador ----
+        clock += DT;
+        for (int i = 0; i < TopVisualizer::N; ++i) {
+            vis.phase[i] += DT * (1.8f + i * 0.25f);
+            float lvl    = playing ? audio.level() : 0.f;
+            float target = lvl * (0.55f + 0.45f * (0.5f + 0.5f * sinf(vis.phase[i])));
+            vis.val[i]  += (target - vis.val[i]) * 0.16f;
+        }
+
+        // ---- Touch: lectura con tolerancia a microcortes ----
+        touchPosition touch; hidTouchRead(&touch);
+        bool touchRaw = (touch.px != 0 || touch.py != 0) && (kHeld & KEY_TOUCH);
+        bool touchActive;
+        if (touchRaw) { touchReleaseGrace=0; touchActive=true; }
+        else { if (++touchReleaseGrace>=3) touchActive=false; else touchActive=touchActivePrev; }
+        bool tJustPressed  =  touchActive && !touchActivePrev;
+        bool tJustReleased = !touchActive &&  touchActivePrev;
+        touchActivePrev = touchActive;
+
+        // ---- Editor de tema (modal sobre toda la app) ----
+        if (inThemeEditor) {
+            bool saved = false;
+            bool stillIn = teUpdate(teState, kDown, kHeld, saved);
+            if (!stillIn) {
+                inThemeEditor = false;
+                if (saved) reloadTheme();
+            }
+            C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+            u32 bgT = teState.params.size() > 0
+                      ? teState.params[0].colorVal.abgr()
+                      : theme.getColor("color.bg_top", Color(20,20,28)).abgr();
+            u32 bgB = teState.params.size() > 1
+                      ? teState.params[1].colorVal.abgr()
+                      : theme.getColor("color.bg_bottom", Color(26,26,38)).abgr();
+            C2D_TargetClear(top, bgT); C2D_SceneBegin(top); teDrawTop(textBuf, teState);
+            C2D_TargetClear(bot, bgB); C2D_SceneBegin(bot); teDrawBot(textBuf, teState);
+            C3D_FrameEnd(0);
+            continue;
+        }
+
+        // ---- Cambio de pestana: D-pad ←/→ o toque en tab bar ----
+        if (!(kHeld & KEY_Y)) {
+            if (kDown & KEY_DLEFT  && activeTab > 0) activeTab--;
+            if (kDown & KEY_DRIGHT && activeTab < 2) activeTab++;
+        }
+        if (tJustPressed && (int)touch.py < (int)TABBAR_H) {
+            int tTab = (int)touch.px / (int)TABBAR_W;
+            if (tTab >= 0 && tTab <= 2) activeTab = tTab;
+        }
+
+        // SELECT: abrir editor de tema rapidamente
+        if (kDown & KEY_SELECT) {
+            teInit(teState, theme);
+            inThemeEditor = true;
+        }
+
+        // ---- Construir colores del tema para cada modulo ----
+        Color cBgTop  = theme.getColor("color.bg_top",    Color(20,20,28));
+        Color cBgBot  = theme.getColor("color.bg_bottom", Color(26,26,38));
+        Color cText   = theme.getColor("color.text",      Color(237,237,239));
+        Color cDim    = theme.getColor("color.text_dim",  Color(122,122,142));
+        Color cAccent = theme.getColor("color.accent",    Color(90,200,170));
+        Color cBar    = theme.getColor("color.progress",  Color(90,200,170));
+        u32 cPanel    = theme.getColor("color.panel",     Color(17,17,32)).abgr();
+        u32 cSep      = theme.getColor("color.separator", Color(37,37,58)).abgr();
+        u32 cRowHl    = theme.getColor("color.row_active",Color(45,45,60)).abgr();
+        u32 cBtn      = theme.getColor("color.button",    Color(32,32,54)).abgr();
+
+        TopColors topColors{ cBgTop.abgr(), cPanel, cSep,
+                             cText.abgr(), cAccent.abgr(), cDim.abgr(), cBar.abgr() };
+
+        PlayerColors playerColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(),
+            cBar.abgr(), cSep,
+            cBtn, C2D_Color32(0x4C,0x4D,0x51,0xFF),
+            C2D_Color32(0x25,0x38,0x37,0xFF),
+            C2D_Color32(0x64,0xD6,0xB6,0xFF)
+        };
+
+        PlaylistsColors plColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
+        };
+
+        SettingsColors setColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
+        };
+
+        // ---- Update de la pestana activa ----
+
+        if (activeTab == TAB_PLAYER) {
+            TabPlayerResult res = uiTabPlayerUpdate(
+                tabPlayer, kDown, touch, tJustPressed, tJustReleased, touchActive);
+
+            if (res.togglePause && audioOk) audio.togglePause();
+            if (res.stop && audioOk) {
+                audio.stop();
+                haveMusic   = false;
+                coverForPath = "";
+                currentCover.free();
+            }
+            if (res.prevTrack && haveMusic) {
+                const Track* t = pl.prev();
+                if (t && audioOk) audio.play(t->path);
+                refreshCover(); nextPreloaded = false;
+            }
+            if (res.nextTrack && haveMusic) {
+                const Track* t = pl.next();
+                if (t && audioOk) audio.play(t->path);
+                refreshCover(); nextPreloaded = false;
+            }
+            if (res.toggleShuffle) {
+                shuffle = !shuffle;
+                pl.setShuffle(shuffle);
+                viewPl.setShuffle(shuffle);
+                songLikedCacheDirty = true;
+            }
+            if (res.cycleRepeat) {
+                auto r = pl.repeat();
+                r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
+                    (r==Playlist::Repeat::All) ? Playlist::Repeat::One :
+                                                  Playlist::Repeat::Off;
+                pl.setRepeat(r);
+                viewPl.setRepeat(r);
+            }
+            if (res.toggleLike && haveMusic && pl.current()) {
+                std::string key = FavoritesDB::pathToKey(pl.current()->path);
+                bool nowLiked = favDB.toggle(key);
+                catalog.setFavoritesCount(favDB.count());
+                songLikedCacheDirty = true;
+                toast.set(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
+            }
+            if (res.seekDone && audioOk)
+                audio.seekTo((double)(res.seekFrac * trackLen));
+            if (res.exitApp) {
+                // Volver al selector: ir a pestaña playlists sub-vista B
+                activeTab = TAB_PLAYLISTS;
+                tabPlaylists.subView = 1;
+            }
+        }
+
+        else if (activeTab == TAB_PLAYLISTS) {
+            // Calcula la fila de la cancion actual en viewPl para resaltado
+            int curSongRow = -1;
+            if (haveMusic && pl.current()) {
+                const std::string& cp = pl.current()->path;
+                for (int i = 0; i < (int)viewPl.size(); ++i) {
+                    const Track* vt = viewPl.trackAtOrder((size_t)i);
+                    if (vt && vt->path == cp) { curSongRow = i; break; }
+                }
+            }
+
+            TabPlaylistsResult res = uiTabPlaylistsUpdate(
+                tabPlaylists, kDown, touch, tJustPressed, tJustReleased, touchActive,
+                (int)viewPl.size(), (int)catalog.size(), curSongRow);
+
+            if (res.openCatalogEntry && res.catalogIdx >= 0) {
+                openPlaylist((size_t)res.catalogIdx);
+                tabPlaylists.songScrollF = 0.f;
+                tabPlaylists.songCursor  = 0;
+                tabPlaylists.subView     = 0;
+            }
+            if (res.playSong) {
+                playFromView(res.songOrderIdx);
+            }
+            if (res.jumpToCurrent && haveMusic && pl.current()) {
+                // Volver al playlist en reproduccion si se esta viendo otro
+                if (activePlIdx != playingPlIdx && playingPlIdx >= 0) {
+                    const PlaylistEntry* pe = catalog.at((size_t)playingPlIdx);
+                    if (pe) {
+                        viewPl.saveMetaCache();
+                        haveView    = loadPE(pe, viewPl);
+                        activePlIdx = playingPlIdx;
+                        viewPl.setRepeat(pl.repeat());
+                        songLikedCacheDirty = true;
+                        startViewMetaScan();
+                        startViewDurationScan();
+                    }
+                }
+                // Centrar en la cancion actual
+                const std::string& cp = pl.current()->path;
+                int cur = 0;
+                for (size_t si = 0; si < viewPl.size(); ++si) {
+                    const Track* vt = viewPl.trackAtOrder(si);
+                    if (vt && vt->path == cp) { cur = (int)si; break; }
+                }
+                int mx = (int)viewPl.size() - 8; if (mx < 0) mx = 0;
+                tabPlaylists.songScrollF = clampf((float)(cur - 4), 0.f, (float)mx);
+                tabPlaylists.songCursor  = cur;
+                tabPlaylists.subView     = 0;
+            }
+            if (res.openSearch) {
+                // Teclado del sistema para buscar
+                if (viewPl.size() > 0) {
+                    SwkbdState swkbd;
+                    swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 64);
+                    swkbdSetHintText(&swkbd, "Buscar en playlist...");
+                    swkbdSetValidation(&swkbd, SWKBD_ANYTHING, 0, 0);
+                    char srchBuf[65] = {};
+                    SwkbdButton btn = swkbdInputText(&swkbd, srchBuf, sizeof(srchBuf));
+                    if (btn == SWKBD_BUTTON_RIGHT && srchBuf[0] != '\0') {
+                        tabPlaylists.searchQuery = srchBuf;
+                        tabPlaylists.searchResults.clear();
+                        tabPlaylists.searchScrollF = 0.f;
+                        tabPlaylists.searchCursor  = 0;
+                        std::string qLow = srchBuf;
+                        for (auto& c : qLow) c = (char)tolower((unsigned char)c);
+                        for (size_t si = 0; si < viewPl.size(); ++si) {
+                            const Track* t = viewPl.trackAtOrder(si);
+                            if (!t) continue;
+                            auto has = [&](const std::string& s) {
+                                std::string sL = s;
+                                for (auto& c : sL) c = (char)tolower((unsigned char)c);
+                                return sL.find(qLow) != std::string::npos;
+                            };
+                            if (has(t->title) || has(t->artist) || has(t->album))
+                                tabPlaylists.searchResults.push_back((int)si);
+                        }
+                        tabPlaylists.searchOpen = true;
+                    }
+                }
+            }
+        }
+
+        else if (activeTab == TAB_SETTINGS) {
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, audio.eqPreset() };
+
+            TabSettingsResult res = uiTabSettingsUpdate(
+                tabSettings, curSettings, kDown, touch,
+                tJustPressed, tJustReleased, touchActive);
+
+            if (res.settingsChanged) {
+                showFilename      = res.newSettings.showFilename;
+                resumeOnHeadphone = res.newSettings.resumeOnHeadphone;
+                // Persistir en theme.cfg via ThemeEditor: actualizar el param
+                // y llamar a teSave. Alternativa ligera: escribir manualmente.
+                FILE* sf = fopen("sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg", "r+");
+                // Simplificado: reescribir el archivo de configuracion completo.
+                // Se delega a reloadTheme() que ya sabe leer, y la escritura
+                // ocurre cuando el usuario abre el editor de tema y guarda.
+                // Para que sea inmediato, escribimos solo los ajustes nuevos.
+                {
+                    FILE* f = fopen("sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg", "a");
+                    if (f) {
+                        fprintf(f, "settings.show_filename = %d\n", showFilename ? 1 : 0);
+                        fprintf(f, "settings.resume_on_headphone = %d\n", resumeOnHeadphone ? 1 : 0);
+                        fclose(f);
+                    }
+                }
+                if (sf) fclose(sf);
+            }
+            if (res.cycleEq && audioOk) {
+                audio.cycleEqPreset();
+                toast.set(std::string("EQ: ") + AudioEngine::eqPresetName(audio.eqPreset()), false);
+            }
+            if (res.openThemeEditor) {
+                teInit(teState, theme);
+                inThemeEditor = true;
+            }
+        }
+
+        if (toast.timer > 0) toast.timer--;
+
+        // ================================================================
+        // DIBUJO
+        // ================================================================
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        pollCover();   // seguro hacerlo aqui: GPU ya termino el frame anterior
+
+        // ---- Pantalla superior ----
+        C2D_TargetClear(top, theme.getColor("color.bg_top", Color(20,20,28)).abgr());
+        C2D_SceneBegin(top);
+
+        bool liked = haveMusic && pl.current() &&
+                     favDB.isLiked(FavoritesDB::pathToKey(pl.current()->path));
+
+        {
+            // Si la cancion no tiene caratula embebida, usar el default_cover.png.
+            const LoadedImage& coverToShow =
+                currentCover.ok ? currentCover : defaultCoverImg;
+            uiTopDraw(textBuf, topStatus, topColors,
+                      coverToShow,
+                      haveMusic ? pl.current() : nullptr,
+                      trackPos, trackLen,
+                      vis,
+                      showFilename, liked,
+                      clock);
+        }
+
+        // ---- Pantalla inferior ----
+        C2D_TargetClear(bot, theme.getColor("color.bg_bottom", Color(26,26,38)).abgr());
+        C2D_SceneBegin(bot);
+
+        // Contenido de la pestana activa (se dibuja primero)
+        if (activeTab == TAB_PLAYER) {
+            const char* plName = "";
+            if (playingPlIdx >= 0) {
+                const PlaylistEntry* pe = catalog.at((size_t)playingPlIdx);
+                if (pe) plName = pe->isFavorites ? "Favoritos" : pe->folder.c_str();
+            }
+            int posIdx = haveMusic ? (int)pl.currentOrderIndex() + 1 : 0;
+            int total  = haveMusic ? (int)pl.size() : 0;
+            int rpt    = (pl.repeat() == Playlist::Repeat::Off) ? 0 :
+                         (pl.repeat() == Playlist::Repeat::All) ? 1 : 2;
+
+            uiTabPlayerDraw(textBuf, tabPlayer, playerColors,
+                            plName, posIdx, total,
+                            playing, shuffle, rpt,
+                            trackPos, trackLen, liked);
+        }
+        else if (activeTab == TAB_PLAYLISTS) {
+            std::string curSongPath = (haveMusic && pl.current()) ? pl.current()->path : "";
+            uiTabPlaylistsDraw(textBuf, tabPlaylists, plColors,
+                               viewPl, catalog,
+                               curSongPath, activePlIdx,
+                               songLikedCache, showFilename, clock);
+        }
+        else if (activeTab == TAB_SETTINGS) {
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, audio.eqPreset() };
+            uiTabSettingsDraw(textBuf, tabSettings, setColors,
+                              curSettings, audio.eqPreset());
+        }
+
+        // Tab bar DESPUES del contenido para que siempre quede por encima
+        // (evita que items del scroll de Ajustes se sobrepongan al header).
+        drawTabBar(textBuf, activeTab,
+                   cBgBot.abgr(), cPanel, cSep,
+                   cText.abgr(), cAccent.abgr());
+
+        // Toast sobre la pantalla inferior
+        drawToast(textBuf, toast);
+
+        C3D_FrameEnd(0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Limpieza
+    // -----------------------------------------------------------------------
+    pl.saveMetaCache();
+    viewPl.saveMetaCache();
+
+    g_coverJob.running.store(false);
+    g_durJob.running.store(false);
+    g_metaJob.running.store(false);
+    if (coverThread)   { threadJoin(coverThread,   U64_MAX); threadFree(coverThread); }
+    if (durationThread){ threadJoin(durationThread,U64_MAX); threadFree(durationThread); }
+    if (metaThread)    { threadJoin(metaThread,    U64_MAX); threadFree(metaThread); }
+
+    currentCover.free();
+    defaultCoverImg.free();
+    catalog.clear();
+    audio.exit();
+    mpg123_exit();
+    dspExit();
+    mcuHwcExit();
+    ptmuExit();
+    aptSetSleepAllowed(true);
+    C2D_TextBufDelete(textBuf);
+    C2D_Fini();
+    C3D_Fini();
+    gfxExit();
+    romfsExit();
+    return 0;
+}

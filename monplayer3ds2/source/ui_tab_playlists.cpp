@@ -1,0 +1,479 @@
+#include "ui_tab_playlists.h"
+#include "ui_common.h"   // uiDrawTextEllipsis, uiDrawMarquee, uiDrawRoundRect,
+                         // uiDrawRoundRectBorder, uiSnapCoord, uiFormatTime,
+                         // uiParseText, uiDrawImageAspect
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <cctype>
+
+// -----------------------------------------------------------------------
+// Constantes de layout — pestaña "Playlists" (y=24..240, 216px de alto)
+// -----------------------------------------------------------------------
+static const float TAB_Y0   = 24.f;
+
+// Header de sub-vista A (lista de canciones)
+static const float HDR_H    = 20.f;
+static const float HDR_Y    = TAB_Y0;
+
+// Botones del header: [···] izq, [🔍] y [>|] der
+static const float BTN_BACK_X = 4.f,  BTN_BACK_W = 22.f;   // [···]
+static const float BTN_JUMP_X = 274.f, BTN_JUMP_W = 20.f;   // [>|]
+static const float BTN_SRCH_X = 248.f, BTN_SRCH_W = 22.f;   // [🔍]
+
+// Lista de canciones (sub-vista A)
+static const float LIST_Y0  = HDR_Y + HDR_H + 1.f;   // y=45
+static const float LIST_H   = 240.f - LIST_Y0 - 1.f;  // ~194px
+static const float ROW_H    = 22.f;
+static const int   ROW_VIS  = (int)(LIST_H / ROW_H);  // filas visibles (~8)
+static const float SB_W     = 5.f;
+static const float SB_X     = 320.f - SB_W - 1.f;
+static const float COL_NUM_W = 26.f;   // ancho columna numero / ▶
+static const float COL_DUR_W = 36.f;   // ancho columna duracion
+
+// -----------------------------------------------------------------------
+// Helpers locales
+// -----------------------------------------------------------------------
+
+static void fillRR(float x, float y, float z, float w, float h, float r, u32 col) {
+    uiDrawRoundRect(x, y, z, w, h, r, col, col);
+}
+
+// Scrollbar: track + thumb proporcional, se oculta si total <= visible.
+static void drawScrollbar(float x, float y, float z, float w, float h,
+                           float scroll, int total, int visible,
+                           u32 trackCol, u32 thumbCol) {
+    if (total <= visible) return;
+    C2D_DrawRectSolid(x, y, z, w, h, trackCol);
+    float thumbH = fmaxf(14.f, h * visible / (float)total);
+    float maxScr  = (float)(total - visible);
+    float t       = (maxScr > 0.f) ? (scroll / maxScr) : 0.f;
+    if (t < 0.f) t = 0.f;
+    if (t > 1.f) t = 1.f;
+    fillRR(x + 1.f, y + t * (h - thumbH), z + 0.01f, w - 2.f, thumbH, 2.f, thumbCol);
+}
+
+// Extrae el nombre de archivo sin extension.
+static std::string pathStem(const std::string& path) {
+    size_t sl = path.rfind('/'), dot = path.rfind('.');
+    std::string fn = (sl != std::string::npos) ? path.substr(sl + 1) : path;
+    if (dot != std::string::npos && dot > sl)
+        fn = fn.substr(0, fn.size() - (path.size() - dot));
+    return fn;
+}
+
+
+// -----------------------------------------------------------------------
+// uiTabPlaylistsUpdate
+// Llamado desde main.cpp cuando la pestaña esta activa.
+// -----------------------------------------------------------------------
+TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
+                                        u32                kDown,
+                                        touchPosition      touch,
+                                        bool               tJustPressed,
+                                        bool               tJustReleased,
+                                        bool               tActive,
+                                        int                viewPlSize,
+                                        int                catSize,
+                                        int                curSongRow) {
+    TabPlaylistsResult r{};
+    int tx = (int)touch.px, ty = (int)touch.py;
+
+    // Aplicar inercia de scroll
+    {
+        int mx = viewPlSize - ROW_VIS; if (mx < 0) mx = 0;
+        st.songScrollF += st.songScrollV;
+        st.songScrollV *= 0.90f;
+        if (fabsf(st.songScrollV) < 0.005f) st.songScrollV = 0.f;
+        if (st.songScrollF < 0.f) { st.songScrollF = 0.f; st.songScrollV = 0.f; }
+        if (st.songScrollF > (float)mx) { st.songScrollF = (float)mx; st.songScrollV = 0.f; }
+    }
+    {
+        int mx = catSize - ROW_VIS; if (mx < 0) mx = 0;
+        st.catScrollF += st.catScrollV;
+        st.catScrollV *= 0.90f;
+        if (fabsf(st.catScrollV) < 0.005f) st.catScrollV = 0.f;
+        if (st.catScrollF < 0.f) { st.catScrollF = 0.f; st.catScrollV = 0.f; }
+        if (st.catScrollF > (float)mx) { st.catScrollF = (float)mx; st.catScrollV = 0.f; }
+    }
+
+    // ---- D-pad en sub-vista A (lista de canciones) ----
+    if (st.subView == 0 && !st.searchOpen) {
+        if (kDown & KEY_DUP) {
+            if (st.songCursor > 0) st.songCursor--;
+            if (st.songCursor < (int)st.songScrollF)
+                st.songScrollF = (float)st.songCursor;
+        }
+        if (kDown & KEY_DDOWN) {
+            if (st.songCursor < viewPlSize - 1) st.songCursor++;
+            if (st.songCursor >= (int)st.songScrollF + ROW_VIS)
+                st.songScrollF = (float)(st.songCursor - ROW_VIS + 1);
+        }
+        if ((kDown & KEY_A) && st.songCursor >= 0 && st.songCursor < viewPlSize) {
+            r.playSong   = true;
+            r.songOrderIdx = st.songCursor;
+        }
+        if (kDown & KEY_B) {
+            st.subView = 1;   // ir a catalogo
+        }
+    }
+
+    // ---- D-pad en sub-vista B (catalogo) ----
+    if (st.subView == 1) {
+        if (kDown & KEY_DUP) {
+            if (st.catCursor > 0) st.catCursor--;
+            if (st.catCursor < (int)st.catScrollF)
+                st.catScrollF = (float)st.catCursor;
+        }
+        if (kDown & KEY_DDOWN) {
+            if (st.catCursor < catSize - 1) st.catCursor++;
+            if (st.catCursor >= (int)st.catScrollF + ROW_VIS)
+                st.catScrollF = (float)(st.catCursor - ROW_VIS + 1);
+        }
+        if ((kDown & KEY_A) && st.catCursor >= 0 && st.catCursor < catSize) {
+            r.openCatalogEntry = true;
+            r.catalogIdx       = st.catCursor;
+            st.subView         = 0;
+        }
+        if (kDown & KEY_B) {
+            st.subView = 0;   // volver a lista de canciones
+        }
+    }
+
+    // ---- Touch ----
+    if (tJustPressed) {
+        st.touchMoved    = false;
+        st.touchStartY   = (float)ty;
+        st.touchLastY    = (float)ty;
+        st.touchVelocity = 0.f;
+        st.touchStartRow = -1;
+        st.touchZone     = TabPlaylistsState::TouchZone::None;
+
+        if (st.subView == 0) {
+            // Botones del header
+            if (ty >= (int)HDR_Y && ty < (int)(HDR_Y + HDR_H)) {
+                if (tx >= (int)BTN_BACK_X && tx < (int)(BTN_BACK_X + BTN_BACK_W))
+                    st.subView = 1;
+                if (tx >= (int)BTN_JUMP_X && tx < (int)(BTN_JUMP_X + BTN_JUMP_W))
+                    r.jumpToCurrent = true;
+                if (tx >= (int)BTN_SRCH_X && tx < (int)(BTN_SRCH_X + BTN_SRCH_W))
+                    r.openSearch = true;
+            }
+            // Lista de canciones
+            else if (ty >= (int)LIST_Y0 && ty < (int)(LIST_Y0 + LIST_H)) {
+                if (tx >= (int)SB_X) {
+                    st.touchZone = TabPlaylistsState::TouchZone::SongSB;
+                    int tot = viewPlSize;
+                    if (tot > ROW_VIS) {
+                        float tmH = fmaxf(14.f, LIST_H * ROW_VIS / (float)tot);
+                        float t2 = ((float)ty - LIST_Y0 - tmH * 0.5f) / (LIST_H - tmH);
+                        if (t2 < 0.f) t2 = 0.f;
+                        if (t2 > 1.f) t2 = 1.f;
+                        st.songScrollF = t2 * (tot - ROW_VIS);
+                    }
+                } else {
+                    st.touchZone = TabPlaylistsState::TouchZone::SongList;
+                    int row = (int)((ty - LIST_Y0) / ROW_H);
+                    if (row >= 0 && row < ROW_VIS) st.touchStartRow = row;
+                }
+            }
+        } else {
+            // Sub-vista B: lista del catalogo
+            if (ty >= (int)LIST_Y0 && ty < (int)(LIST_Y0 + LIST_H)) {
+                if (tx >= (int)SB_X) {
+                    st.touchZone = TabPlaylistsState::TouchZone::CatSB;
+                } else {
+                    st.touchZone = TabPlaylistsState::TouchZone::CatList;
+                    int row = (int)((ty - LIST_Y0) / ROW_H);
+                    if (row >= 0 && row < ROW_VIS) st.touchStartRow = row;
+                }
+            }
+        }
+    }
+
+    // --- Touch: arrastre ---
+    // Guard hasTouch: frames de gracia tienen touch.px/py=0,0 y causarian:
+    //   - delta espurio que convierte taps en "movidos" (rompe tap-to-select)
+    //   - scroll involuntario al soltar el dedo
+    if (tActive && !tJustPressed) {
+        bool hasTouch = (touch.px != 0 || touch.py != 0);
+        if (hasTouch) {
+            float dy = (float)ty - st.touchLastY;
+            st.touchLastY = (float)ty;
+            float dist = fabsf((float)ty - st.touchStartY);
+            if (dist > 6.f) st.touchMoved = true;
+
+            if (st.touchMoved) {
+                float delta = -dy / ROW_H;
+                if (st.touchZone == TabPlaylistsState::TouchZone::SongList) {
+                    int mx = viewPlSize - ROW_VIS; if (mx < 0) mx = 0;
+                    st.songScrollF += delta;
+                    if (st.songScrollF < 0.f) st.songScrollF = 0.f;
+                    if (st.songScrollF > (float)mx) st.songScrollF = (float)mx;
+                    st.touchVelocity = st.touchVelocity * 0.5f + delta * 0.5f;
+                } else if (st.touchZone == TabPlaylistsState::TouchZone::CatList) {
+                    int mx = catSize - ROW_VIS; if (mx < 0) mx = 0;
+                    st.catScrollF += delta;
+                    if (st.catScrollF < 0.f) st.catScrollF = 0.f;
+                    if (st.catScrollF > (float)mx) st.catScrollF = (float)mx;
+                    st.touchVelocity = st.touchVelocity * 0.5f + delta * 0.5f;
+                } else if (st.touchZone == TabPlaylistsState::TouchZone::SongSB) {
+                    int tot = viewPlSize;
+                    if (tot > ROW_VIS) {
+                        float tmH = fmaxf(14.f, LIST_H * ROW_VIS / (float)tot);
+                        float t2 = ((float)ty - LIST_Y0 - tmH * 0.5f) / (LIST_H - tmH);
+                        if (t2 < 0.f) t2 = 0.f; if (t2 > 1.f) t2 = 1.f;
+                        st.songScrollF = t2 * (tot - ROW_VIS);
+                    }
+                } else if (st.touchZone == TabPlaylistsState::TouchZone::CatSB) {
+                    int tot = catSize;
+                    if (tot > ROW_VIS) {
+                        float tmH = fmaxf(14.f, LIST_H * ROW_VIS / (float)tot);
+                        float t2 = ((float)ty - LIST_Y0 - tmH * 0.5f) / (LIST_H - tmH);
+                        if (t2 < 0.f) t2 = 0.f; if (t2 > 1.f) t2 = 1.f;
+                        st.catScrollF = t2 * (tot - ROW_VIS);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Touch: soltar ---
+    if (tJustReleased) {
+        if (!st.touchMoved && st.touchStartRow >= 0) {
+            if (st.touchZone == TabPlaylistsState::TouchZone::SongList) {
+                int idx = (int)st.songScrollF + st.touchStartRow;
+                if (idx >= 0 && idx < viewPlSize) {
+                    r.playSong     = true;
+                    r.songOrderIdx = idx;
+                    st.songCursor  = idx;
+                }
+            } else if (st.touchZone == TabPlaylistsState::TouchZone::CatList) {
+                int idx = (int)st.catScrollF + st.touchStartRow;
+                if (idx >= 0 && idx < catSize) {
+                    r.openCatalogEntry = true;
+                    r.catalogIdx       = idx;
+                    st.catCursor       = idx;
+                    st.subView         = 0;  // ir a lista de canciones de ese playlist
+                }
+            }
+        } else if (st.touchMoved) {
+            if (st.touchZone == TabPlaylistsState::TouchZone::SongList)
+                st.songScrollV = st.touchVelocity;
+            else if (st.touchZone == TabPlaylistsState::TouchZone::CatList)
+                st.catScrollV = st.touchVelocity;
+        }
+        st.touchStartRow = -1;
+        st.touchZone = TabPlaylistsState::TouchZone::None;
+    }
+
+    return r;
+}
+
+// -----------------------------------------------------------------------
+// uiTabPlaylistsDraw
+// Llamado desde main.cpp en cada frame cuando la pestaña esta activa.
+// -----------------------------------------------------------------------
+void uiTabPlaylistsDraw(C2D_TextBuf              buf,
+                        const TabPlaylistsState& st,
+                        const PlaylistsColors&   col,
+                        const Playlist&          viewPl,
+                        const PlaylistCatalog&   catalog,
+                        const std::string&       curSongPath,
+                        int                      activePlIdx,
+                        const std::vector<bool>& likedCache,
+                        bool                     showFilename,
+                        float                    clockSec) {
+
+    C2D_DrawRectSolid(0, TAB_Y0, 0.1f, 320.f, 240.f - TAB_Y0, col.bg);
+
+    // ================================================================
+    // SUB-VISTA A — lista de canciones del playlist visible
+    // ================================================================
+    if (st.subView == 0) {
+        // Header
+        C2D_DrawRectSolid(0, HDR_Y, 0.2f, 320.f, HDR_H, col.panel);
+        C2D_DrawRectSolid(0, HDR_Y + HDR_H, 0.25f, 320.f, 1.f, col.sep);
+
+        // Boton [···] volver a catalogo
+        uiDrawRoundRectBorder(BTN_BACK_X, HDR_Y + 3.f, 0.3f,
+                              BTN_BACK_W, HDR_H - 6.f, 3.f,
+                              col.panel, col.sep, 1.f);
+        uiDrawTextEllipsis(buf, "...", BTN_BACK_X + 4.f, HDR_Y + 4.f,
+                           BTN_BACK_W, 0.38f, col.dim, 0.4f);
+
+        // Nombre del playlist activo (entre los botones)
+        {
+            const PlaylistEntry* pe = (activePlIdx >= 0) ? catalog.at(activePlIdx) : nullptr;
+            const char* plName = pe ? (pe->isFavorites ? "Favoritos" : pe->folder.c_str()) : "";
+            float nameX = BTN_BACK_X + BTN_BACK_W + 4.f;
+            float nameW = BTN_SRCH_X - nameX - 4.f;
+            u32 nameCol = (pe && pe->isFavorites) ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
+                                                  : col.text;
+            uiDrawTextEllipsis(buf, plName, nameX, HDR_Y + 4.f, nameW, 0.40f, nameCol, 0.3f);
+        }
+
+        // Boton busqueda [🔍]
+        bool srchActive = st.searchOpen;
+        u32 srchBg = srchActive ? col.accent : 0xFF252535u;
+        fillRR(BTN_SRCH_X, HDR_Y + 3.f, 0.3f, BTN_SRCH_W, HDR_H - 6.f, 3.f, srchBg);
+        {   // icono lupa: circulo + mango
+            u32 ic = srchActive ? 0xFF101018u : col.text;
+            float scx = BTN_SRCH_X + 7.f, scy = HDR_Y + 9.f;
+            C2D_DrawCircleSolid(scx, scy, 0.4f, 4.f, ic);
+            C2D_DrawCircleSolid(scx, scy, 0.41f, 2.5f, srchBg);
+            C2D_DrawRectSolid(scx+2.f, scy+2.5f, 0.4f, 2.f, 5.f, ic);
+        }
+
+        // Boton saltar [>|]
+        fillRR(BTN_JUMP_X, HDR_Y + 3.f, 0.3f, BTN_JUMP_W, HDR_H - 6.f, 3.f, 0xFF252535u);
+        uiDrawTextEllipsis(buf, ">|", BTN_JUMP_X + 3.f, HDR_Y + 4.f,
+                           BTN_JUMP_W, 0.36f, col.dim, 0.4f);
+
+        // Lista de canciones
+        int songTotal = (int)viewPl.size();
+        int songScroll = (int)st.songScrollF;
+
+        drawScrollbar(SB_X, LIST_Y0, 0.45f, SB_W, LIST_H,
+                      st.songScrollF, songTotal, ROW_VIS, col.sep, col.accent);
+
+        for (int row = 0; row < ROW_VIS; ++row) {
+            int idx = songScroll + row;
+            if (idx >= songTotal) break;
+            const Track* t = viewPl.trackAtOrder((size_t)idx);
+            if (!t) break;
+
+            float ry = LIST_Y0 + row * ROW_H;
+            bool isCur    = (!curSongPath.empty() && t->path == curSongPath);
+            bool isCursor = (idx == st.songCursor);
+            bool isLiked  = (idx < (int)likedCache.size() && likedCache[(size_t)idx]);
+
+            // Fondo fila activa
+            if (isCur)
+                fillRR(1.f, ry + 1.f, 0.3f, SB_X - 3.f, ROW_H - 2.f, 3.f, col.rowActive);
+
+            // Borde cursor D-pad
+            if (isCursor)
+                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.35f,
+                                      SB_X - 3.f, ROW_H - 2.f, 3.f,
+                                      0x00000000u, col.accent, 1.f);
+
+            // Barra de favorito (linea rosada izq)
+            if (isLiked)
+                C2D_DrawRectSolid(1.f, ry + 3.f, 0.5f, 2.f, ROW_H - 6.f,
+                                  C2D_Color32(0xFF, 0x70, 0x90, 0xFF));
+
+            // Numero o icono ▶
+            {
+                char num[12]; snprintf(num, sizeof(num), "%d", idx + 1);
+                C2D_Text nt; C2D_TextBufClear(buf);
+                C2D_TextParse(&nt, buf, isCur ? "\xe2\x96\xb6" : num);
+                C2D_TextOptimize(&nt);
+                float nw, nh; C2D_TextGetDimensions(&nt, 0.42f, 0.42f, &nw, &nh);
+                C2D_DrawText(&nt, C2D_WithColor,
+                             uiSnapCoord(4.f + COL_NUM_W - nw - 2.f),
+                             uiSnapCoord(ry + (ROW_H - nh) * 0.5f),
+                             0.5f, 0.42f, 0.42f,
+                             isCur ? col.accent : col.dim);
+            }
+
+            // Titulo (o nombre de archivo)
+            std::string dispTitle = showFilename ? pathStem(t->path) : t->title;
+            float titleX = 4.f + COL_NUM_W + 4.f;
+            float titleW = SB_X - titleX - COL_DUR_W - 4.f;
+            if (isCur)
+                uiDrawMarquee(buf, dispTitle, titleX, ry + 4.f,
+                              titleW, 0.42f, col.text, clockSec);
+            else
+                uiDrawTextEllipsis(buf, dispTitle, titleX, ry + 4.f,
+                                   titleW, 0.42f, col.text, 0.5f);
+
+            // Duracion
+            char dur[12]; uiFormatTime(dur, sizeof(dur), (double)t->durationSec);
+            C2D_Text dx; C2D_TextBufClear(buf);
+            if (uiParseText(&dx, buf, dur)) {
+                float dw, dh; C2D_TextGetDimensions(&dx, 0.40f, 0.40f, &dw, &dh);
+                C2D_DrawText(&dx, C2D_WithColor,
+                             uiSnapCoord(SB_X - dw - 3.f),
+                             uiSnapCoord(ry + (ROW_H - dh) * 0.5f),
+                             0.5f, 0.40f, 0.40f,
+                             isCur ? col.dim : 0xFF525260u);
+            }
+        }
+
+        if (songTotal == 0) {
+            uiDrawTextEllipsis(buf, "Lista vacia", 10.f,
+                               LIST_Y0 + LIST_H * 0.4f, 300.f,
+                               0.46f, col.dim);
+        }
+    }
+
+    // ================================================================
+    // SUB-VISTA B — catalogo de playlists
+    // ================================================================
+    else {
+        // Header
+        C2D_DrawRectSolid(0, HDR_Y, 0.2f, 320.f, HDR_H, col.panel);
+        C2D_DrawRectSolid(0, HDR_Y + HDR_H, 0.25f, 320.f, 1.f, col.sep);
+        uiDrawTextEllipsis(buf, "Mis Playlists", 8.f, HDR_Y + 3.f,
+                           300.f, 0.42f, col.accent, 0.3f);
+
+        int catTotal  = (int)catalog.size();
+        int catScroll = (int)st.catScrollF;
+
+        drawScrollbar(SB_X, LIST_Y0, 0.45f, SB_W, LIST_H,
+                      st.catScrollF, catTotal, ROW_VIS, col.sep, col.accent);
+
+        for (int row = 0; row < ROW_VIS; ++row) {
+            int idx = catScroll + row;
+            if (idx >= catTotal) break;
+            const PlaylistEntry* pe = catalog.at((size_t)idx);
+            if (!pe) break;
+
+            float ry = LIST_Y0 + row * ROW_H;
+            bool isActive = (idx == activePlIdx);
+            bool isCursor = (idx == st.catCursor);
+
+            if (isActive)
+                fillRR(1.f, ry + 1.f, 0.3f, SB_X - 3.f, ROW_H - 2.f, 3.f, col.rowActive);
+            if (isCursor)
+                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.35f, SB_X - 3.f, ROW_H - 2.f,
+                                      3.f, 0x00000000u, col.accent, 1.f);
+
+            // Icono o corazon (favoritos)
+            float iconX = 4.f, iconY = ry + 4.f;
+            if (pe->isFavorites) {
+                u32 hcol = isActive ? col.accent : C2D_Color32(0xCC,0x50,0x70,0xFF);
+                fillRR(iconX,     iconY, 0.5f, 5.f, 4.f, 2.f, hcol);
+                fillRR(iconX+4.f, iconY, 0.5f, 5.f, 4.f, 2.f, hcol);
+                C2D_DrawTriangle(iconX-1.f, iconY+3.f, hcol,
+                                 iconX+10.f,iconY+3.f, hcol,
+                                 iconX+4.5f,iconY+8.f, hcol, 0.5f);
+            } else if (pe->hasIcon()) {
+                uiDrawImageAspect(pe->icon, iconX, iconY, 0.5f, 14.f);
+            } else {
+                fillRR(iconX, iconY, 0.5f, 14.f, 14.f, 3.f, col.sep);
+            }
+
+            // Nombre
+            const std::string& name = pe->isFavorites
+                                      ? (const std::string&)std::string("Favoritos")
+                                      : pe->folder;
+            u32 nameCol = pe->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
+                         : isActive ? col.accent : col.text;
+            uiDrawTextEllipsis(buf, name, iconX + 18.f, ry + 4.f,
+                               SB_X - iconX - 56.f, 0.42f, nameCol, 0.5f);
+
+            // Conteo de canciones
+            char cnt[8]; snprintf(cnt, sizeof(cnt), "%d", pe->trackCount);
+            C2D_Text cx; C2D_TextBufClear(buf);
+            if (uiParseText(&cx, buf, cnt)) {
+                float cw, ch; C2D_TextGetDimensions(&cx, 0.38f, 0.38f, &cw, &ch);
+                C2D_DrawText(&cx, C2D_WithColor,
+                             uiSnapCoord(SB_X - cw - 4.f),
+                             uiSnapCoord(ry + (ROW_H - ch) * 0.5f),
+                             0.5f, 0.38f, 0.38f, col.dim);
+            }
+        }
+    }
+}

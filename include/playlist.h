@@ -12,7 +12,10 @@ struct Track {
     std::string artist;     // ID3 TPE1 (vacio si no hay tag)
     std::string album;      // ID3 TALB (vacio si no hay tag)
     std::string filename;   // nombre de archivo sin extension (fallback)
-    int durationSec = 0;    // duracion en segundos (0 = desconocida)
+    int      durationSec  = 0;    // duracion en segundos (0 = desconocida)
+    uint32_t mtime        = 0;    // st_mtime del archivo (para validar cache)
+    float    replayGainDb = 0.0f; // dB de ajuste (0 = sin ajuste)
+    bool     metaCached   = false; // true si titulo/duracion/rgain vienen de cache
 };
 
 class Playlist {
@@ -24,6 +27,13 @@ public:
     // Ignora silenciosamente rutas que no existan en disco.
     bool loadFromPaths(const std::string& displayName,
                        const std::vector<std::string>& paths);
+
+    // Carga desde un archivo .m3u / .m3u8.
+    bool loadFromM3U(const std::string& m3uPath);
+
+    // Restaura un orden de reproduccion guardado (para shuffle persistente).
+    void setOrder(const std::vector<size_t>& order, size_t pos);
+    const std::vector<size_t>& order() const { return order_; }
 
     const std::string& name() const { return name_; }
     const std::string& iconPath() const { return iconPath_; } // "" si no hay
@@ -72,7 +82,11 @@ public:
     void setMetaForPath(const std::string& path,
                         const std::string& title,
                         const std::string& artist,
-                        const std::string& album);
+                        const std::string& album,
+                        float replayGainDb = 0.0f);
+
+    // Guarda metadatos actuales en cache para carga rapida en la proxima sesion.
+    void saveMetaCache() const;
 
     // Acceso por indice estable (orden en carpeta, no el shuffle).
     const Track* trackAtIndex(size_t index) const;

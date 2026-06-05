@@ -1,0 +1,367 @@
+#include "playlist.h"
+#include "metadata.h"
+#include <dirent.h>
+#include <algorithm>
+#include <random>
+#include <chrono>
+#include <cstring>
+#include <cstdio>
+#include <unordered_map>
+#include <functional>
+#include <sys/stat.h>
+
+// -----------------------------------------------------------------------
+// Cache de metadatos: archivo binario ".metacache" en la carpeta playlist.
+// Formato: magic(4) | N(4) | N×{ mtime(4) | filename\0 | title\0 | artist\0 | album\0 }
+// -----------------------------------------------------------------------
+// v4: agrega durationSec (u32) y replayGainDb (float) por entrada
+static const char kCacheMagic[4] = {'M','P','C','4'};
+
+struct CachedMeta {
+    uint32_t mtime = 0;
+    std::string title, artist, album;
+    int   durationSec  = 0;
+    float replayGainDb = 0.f;
+};
+
+static void writeStr(FILE* f, const std::string& s) {
+    fwrite(s.c_str(), 1, s.size() + 1, f); // incluye \0
+}
+static std::string readStr(FILE* f) {
+    std::string out;
+    int c;
+    while ((c = fgetc(f)) != EOF && c != '\0') out += (char)c;
+    return out;
+}
+static void writeU32(FILE* f, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)(v>>24),(uint8_t)(v>>16),(uint8_t)(v>>8),(uint8_t)v};
+    fwrite(b, 1, 4, f);
+}
+static uint32_t readU32(FILE* f) {
+    uint8_t b[4]; if (fread(b,1,4,f)!=4) return 0;
+    return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|(uint32_t)b[3];
+}
+static void writeI32(FILE* f, int32_t v) { writeU32(f, (uint32_t)v); }
+static int32_t readI32(FILE* f) { return (int32_t)readU32(f); }
+static void writeF32(FILE* f, float v) {
+    uint32_t u; memcpy(&u, &v, 4); writeU32(f, u);
+}
+static float readF32(FILE* f) {
+    uint32_t u = readU32(f); float v; memcpy(&v, &u, 4); return v;
+}
+
+static void loadMetaCache(const std::string& dir,
+                          std::unordered_map<std::string,CachedMeta>& out) {
+    std::string path = dir + "/.metacache";
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    char magic[4]; if (fread(magic,1,4,f)!=4||memcmp(magic,kCacheMagic,4)!=0){fclose(f);return;}
+    uint32_t n = readU32(f);
+    for (uint32_t i = 0; i < n; ++i) {
+        CachedMeta cm;
+        cm.mtime       = readU32(f);
+        std::string fn = readStr(f);
+        cm.title       = readStr(f);
+        cm.artist      = readStr(f);
+        cm.album       = readStr(f);
+        cm.durationSec = readI32(f);
+        cm.replayGainDb= readF32(f);
+        if (!fn.empty()) out[fn] = std::move(cm);
+    }
+    fclose(f);
+}
+
+static bool hasAudioExt(const std::string& f) {
+    auto ends = [&](const char* e){
+        size_t n = strlen(e);
+        if (f.size() < n) return false;
+        return strcasecmp(f.c_str() + f.size() - n, e) == 0;
+    };
+    return ends(".mp3") || ends(".ogg") || ends(".opus") ||
+           ends(".flac") || ends(".wav");
+}
+
+bool Playlist::load(const std::string& folderName) {
+    name_ = folderName;
+    tracks_.clear();
+    iconPath_.clear();
+    pos_ = 0;
+
+    std::string dir = "sdmc:/3ds/MonPlayer3ds/playlists/" + folderName;
+
+    // Cargar cache de metadatos (evita re-leer ID3 si el archivo no cambio).
+    std::unordered_map<std::string, CachedMeta> cache;
+    loadMetaCache(dir, cache);
+
+    // Escaneo recursivo: recorre rootDir y subdirectorios
+    std::function<void(const std::string&, const std::string&)> scanDir =
+        [&](const std::string& absDir, const std::string& relPrefix) {
+            DIR* d = opendir(absDir.c_str());
+            if (!d) return;
+            struct dirent* e;
+            while ((e = readdir(d)) != nullptr) {
+                std::string fn = e->d_name;
+                if (fn == "." || fn == "..") continue;
+                std::string fullPath = absDir + "/" + fn;
+                struct stat st;
+                if (stat(fullPath.c_str(), &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) {
+                    // Subcarpeta: recursion
+                    scanDir(fullPath, relPrefix.empty() ? fn : relPrefix + "/" + fn);
+                } else {
+                    if (relPrefix.empty() && strcasecmp(fn.c_str(), "icon.png") == 0) {
+                        iconPath_ = fullPath;
+                        continue;
+                    }
+                    if (!hasAudioExt(fn)) continue;
+                    Track t;
+                    t.path = fullPath;
+                    size_t dot = fn.find_last_of('.');
+                    t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+                    t.mtime = (uint32_t)st.st_mtime;
+                    // Clave de cache = ruta relativa dentro de la playlist
+                    std::string cacheKey = relPrefix.empty() ? fn : relPrefix + "/" + fn;
+                    auto it = cache.find(cacheKey);
+                    if (it != cache.end() && it->second.mtime == t.mtime) {
+                        // Cache hit: mtime coincide, el archivo no cambio
+                        t.title       = it->second.title.empty() ? t.filename
+                                                                  : it->second.title;
+                        t.artist      = it->second.artist;
+                        t.album       = it->second.album;
+                        t.durationSec = it->second.durationSec;
+                        t.replayGainDb= it->second.replayGainDb;
+                        t.metaCached  = true;
+                    } else {
+                        t.title = t.filename;  // se escaneara en segundo plano
+                    }
+                    tracks_.push_back(std::move(t));
+                }
+            }
+            closedir(d);
+        };
+    scanDir(dir, "");
+
+    // Orden inicial por nombre de archivo; se actualiza al cargarse los metadatos.
+    std::sort(tracks_.begin(), tracks_.end(),
+              [](const Track& a, const Track& b){
+                  return a.filename < b.filename;
+              });
+
+    rebuildOrder();
+    return !tracks_.empty();
+}
+
+bool Playlist::loadFromPaths(const std::string& displayName,
+                             const std::vector<std::string>& paths) {
+    name_ = displayName;
+    tracks_.clear();
+    iconPath_.clear();
+    pos_ = 0;
+    tracks_.reserve(paths.size());
+
+    for (const auto& p : paths) {
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+
+        size_t sl = p.rfind('/');
+        std::string fn = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+
+        Track t;
+        t.path = p;
+        size_t dot = fn.find_last_of('.');
+        t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+        t.title  = t.filename;  // placeholder; el hilo de metadatos lo actualiza
+
+        tracks_.push_back(std::move(t));
+    }
+
+    std::sort(tracks_.begin(), tracks_.end(),
+              [](const Track& a, const Track& b){
+                  return a.filename < b.filename;
+              });
+
+    rebuildOrder();
+    return !tracks_.empty();
+}
+
+void Playlist::rebuildOrder() {
+    order_.resize(tracks_.size());
+    for (size_t i = 0; i < order_.size(); ++i) order_[i] = i;
+
+    if (shuffle_ && order_.size() > 1) {
+        // Semilla basada en el reloj -> orden distinto en cada sesion.
+        auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
+        std::mt19937 rng((unsigned)seed);
+        std::shuffle(order_.begin(), order_.end(), rng);
+    }
+    pos_ = 0;
+}
+
+void Playlist::setShuffle(bool on) {
+    if (shuffle_ == on) return;
+    size_t curTrack = order_.empty() ? 0 : order_[pos_];
+    shuffle_ = on;
+    rebuildOrder();
+    if (on && !order_.empty()) {
+        // Al activar shuffle, poner la cancion actual en la posicion 0
+        // para que no hayan otras canciones antes de la que ya sonaba.
+        for (size_t i = 0; i < order_.size(); ++i) {
+            if (order_[i] == curTrack) {
+                std::swap(order_[0], order_[i]);
+                pos_ = 0;
+                break;
+            }
+        }
+    } else {
+        // Al desactivar, reposicionar pos_ sobre la misma cancion.
+        for (size_t i = 0; i < order_.size(); ++i)
+            if (order_[i] == curTrack) { pos_ = i; break; }
+    }
+}
+
+const Track* Playlist::current() const {
+    if (tracks_.empty()) return nullptr;
+    return &tracks_[order_[pos_]];
+}
+
+const Track* Playlist::peekRelative(int offset) const {
+    if (tracks_.empty()) return nullptr;
+    long n = (long)order_.size();
+    long idx = (long)pos_ + offset;
+    if (repeat_ == Repeat::All) {
+        idx = ((idx % n) + n) % n;          // envuelve
+    } else {
+        if (idx < 0 || idx >= n) return nullptr;
+    }
+    return &tracks_[order_[idx]];
+}
+
+const Track* Playlist::peekNext() const { return peekRelative(1); }
+const Track* Playlist::peekPrev() const { return peekRelative(-1); }
+
+const Track* Playlist::trackAtOrder(size_t orderIndex) const {
+    if (orderIndex >= order_.size()) return nullptr;
+    return &tracks_[order_[orderIndex]];
+}
+
+const Track* Playlist::jumpToOrder(size_t orderIndex) {
+    if (orderIndex >= order_.size()) return current();
+    pos_ = orderIndex;
+    return current();
+}
+
+const Track* Playlist::trackAtIndex(size_t index) const {
+    if (index >= tracks_.size()) return nullptr;
+    return &tracks_[index];
+}
+
+void Playlist::setDurationForPath(const std::string& path, int sec) {
+    if (sec <= 0) return;
+    for (auto& t : tracks_) {
+        if (t.path == path) { t.durationSec = sec; break; }
+    }
+}
+
+void Playlist::setMetaForPath(const std::string& path,
+                               const std::string& title,
+                               const std::string& artist,
+                               const std::string& album,
+                               float replayGainDb) {
+    for (auto& t : tracks_) {
+        if (t.path == path) {
+            t.title        = title;
+            t.artist       = artist;
+            t.album        = album;
+            t.replayGainDb = replayGainDb;
+            t.metaCached   = true;  // marcar para que saveMetaCache lo persista
+            break;
+        }
+    }
+}
+
+bool Playlist::loadFromM3U(const std::string& m3uPath) {
+    tracks_.clear(); iconPath_.clear(); pos_ = 0;
+    // Nombre de display = filename sin extension
+    size_t sl = m3uPath.rfind('/'), dot = m3uPath.rfind('.');
+    std::string fn = (sl != std::string::npos) ? m3uPath.substr(sl+1) : m3uPath;
+    name_ = (dot != std::string::npos && dot > sl) ? fn.substr(0, fn.size()-(m3uPath.size()-dot)) : fn;
+
+    std::string baseDir = (sl != std::string::npos) ? m3uPath.substr(0, sl) : ".";
+    FILE* f = fopen(m3uPath.c_str(), "r");
+    if (!f) return false;
+    std::vector<std::string> paths;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]='\0';
+        if (n == 0 || buf[0] == '#') continue;
+        std::string p = buf;
+        // Resolver rutas relativas respecto al directorio del .m3u
+        if (p[0] != '/' && !(p.size() > 5 && p.substr(0,5) == "sdmc:"))
+            p = baseDir + "/" + p;
+        paths.push_back(std::move(p));
+    }
+    fclose(f);
+    return loadFromPaths(name_, paths);
+}
+
+void Playlist::setOrder(const std::vector<size_t>& order, size_t pos) {
+    if (order.size() != tracks_.size()) return;
+    // Validar que todos los indices sean correctos
+    for (size_t idx : order) if (idx >= tracks_.size()) return;
+    order_ = order;
+    pos_ = pos < order_.size() ? pos : 0;
+}
+
+void Playlist::saveMetaCache() const {
+    if (tracks_.empty() || name_.empty()) return;
+    std::string dir  = "sdmc:/3ds/MonPlayer3ds/playlists/" + name_;
+    std::string path = dir + "/.metacache";
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    fwrite(kCacheMagic, 1, 4, f);
+    // Solo guardar tracks con metadata real (titulo != filename)
+    uint32_t count = 0;
+    for (const auto& t : tracks_)
+        if (t.mtime > 0) ++count;
+    writeU32(f, count);
+    for (const auto& t : tracks_) {
+        if (t.mtime == 0) continue;
+        std::string relKey = t.path.size() > dir.size() + 1
+                             ? t.path.substr(dir.size() + 1) : t.path;
+        writeU32(f, t.mtime);
+        writeStr(f, relKey);
+        writeStr(f, t.title);
+        writeStr(f, t.artist);
+        writeStr(f, t.album);
+        writeI32(f, t.durationSec);
+        writeF32(f, t.replayGainDb);
+    }
+    fclose(f);
+}
+
+const Track* Playlist::next() {
+    if (tracks_.empty()) return nullptr;
+    if (repeat_ == Repeat::One) return current();  // repite la misma
+
+    if (pos_ + 1 >= order_.size()) {
+        if (repeat_ == Repeat::All) pos_ = 0;       // bucle de playlist
+        else return nullptr;                        // fin
+    } else {
+        ++pos_;
+    }
+    return current();
+}
+
+const Track* Playlist::prev() {
+    if (tracks_.empty()) return nullptr;
+    if (repeat_ == Repeat::One) return current();
+
+    if (pos_ == 0) {
+        if (repeat_ == Repeat::All) pos_ = order_.size() - 1;
+        else return current();
+    } else {
+        --pos_;
+    }
+    return current();
+}

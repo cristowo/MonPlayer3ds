@@ -39,9 +39,31 @@ public:
     // Se procesa en el hilo de audio para no tocar mpg123 de forma concurrente.
     void seekTo(double seconds);
 
+    // Pre-carga la siguiente pista para transicion gapless.
+    // Llamar cuando queden ~3s de la pista actual.
+    void setNext(const std::string& path);
+
+    // True cuando el engine hizo un cambio de pista gapless (sin pasar por finished_).
+    // El hilo principal debe llamar pl.next() y refrescar la UI.
+    bool trackSwitched() const { return trackSwitched_.load(); }
+    void clearTrackSwitched() { trackSwitched_.store(false); }
+
     // True cuando la cancion termino sola (para que la UI haga next()).
     bool finished() const { return finished_.load(); }
     void clearFinished() { finished_.store(false); }
+
+    // Bitrate en kbps del track actual (0 si desconocido o no es MP3).
+    int bitrateKbps() const { return bitrateKbps_.load(); }
+
+    // Aplica ganancia ReplayGain en dB al canal NDSP (0 = sin ajuste).
+    void setGain(float dB);
+
+    // Ecualizador 5 bandas (60/250/1k/4k/12kHz).
+    // Presets: 0=Plano 1=Bajos 2=Agudos 3=V-Shape 4=Clasico 5=Pop
+    static constexpr int kEqPresets = 6;
+    static const char*   eqPresetName(int p);
+    void cycleEqPreset();
+    int  eqPreset() const { return eqPresetIdx_.load(); }
 
     // Posicion y duracion en segundos (aprox, segun samples reproducidos).
     double positionSeconds() const;
@@ -64,15 +86,19 @@ private:
     std::atomic<bool> paused_{false};
     std::atomic<bool> finished_{false};
     std::atomic<bool> hasTrack_{false};
+    std::atomic<bool> trackSwitched_{false};
     std::atomic<double> duration_{0.0};
     std::atomic<unsigned long long> samplesPlayed_{0};
     std::atomic<int> sampleRate_{44100};
     std::atomic<int> channels_{2};
     std::atomic<float> level_{0.0f};
+    std::atomic<int>  bitrateKbps_{0};
+    std::atomic<int>  eqPresetIdx_{0};   // 0=Plano (sin filtros)
 
     Thread thread_ = nullptr;
     LightLock lock_;            // protege el cambio de pista
     std::string pendingPath_;   // pista a cargar (si la hay)
+    std::string nextPath_;      // siguiente pista para gapless (bajo lock_)
     std::atomic<bool> changeRequested_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> seekRequested_{false};

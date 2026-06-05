@@ -29,6 +29,7 @@ static const struct {
     {"color.button",        "Boton",         true,  {32,32,54,255},    0,0,0,0},
     {"layout.cover_size",   "Tam.caratula",  false, {0,0,0,0}, 124.f, 48.f, 140.f, 4.f},
     {"layout.cover_radius", "Radio esq.",    false, {0,0,0,0},   6.f,  0.f,  20.f, 1.f},
+    {"settings.show_filename","Nombre arch.", false, {0,0,0,0},   0.f,  0.f,   1.f, 1.f},
 };
 static const int kN = (int)(sizeof(kDefs) / sizeof(kDefs[0]));
 

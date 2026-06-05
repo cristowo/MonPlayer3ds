@@ -18,6 +18,47 @@
 #include <mpg123.h>
 
 // -----------------------------------------------------------------------
+// Logger de errores a SD
+// -----------------------------------------------------------------------
+static void logHistory(const std::string& title, const std::string& artist,
+                       const std::string& path) {
+    static const char* kHist = "sdmc:/3ds/MonPlayer3ds/history.txt";
+    // Leer hasta 49 entradas previas
+    std::vector<std::string> lines;
+    FILE* fr = fopen(kHist, "r");
+    if (fr) {
+        char buf[512];
+        while (fgets(buf, sizeof(buf), fr) && lines.size() < 49) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]='\0';
+            if (n > 0) lines.push_back(buf);
+        }
+        fclose(fr);
+    }
+    // Insertar nueva entrada al inicio
+    char entry[512];
+    snprintf(entry, sizeof(entry), "%s|%s|%s", title.c_str(), artist.c_str(), path.c_str());
+    lines.insert(lines.begin(), entry);
+    FILE* fw = fopen(kHist, "w");
+    if (fw) {
+        for (size_t i = 0; i < lines.size() && i < 50; ++i)
+            fprintf(fw, "%s\n", lines[i].c_str());
+        fclose(fw);
+    }
+}
+
+static void logErr(const char* msg) {
+    FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+    if (!lf) return;
+    time_t t = time(nullptr);
+    struct tm* tm = localtime(&t);
+    fprintf(lf, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n",
+            tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday,
+            tm->tm_hour, tm->tm_min, tm->tm_sec, msg);
+    fclose(lf);
+}
+
+// -----------------------------------------------------------------------
 // Utilidades globales
 // -----------------------------------------------------------------------
 
@@ -111,9 +152,13 @@ struct MetaJob {
 
     std::string resultPath;
     std::string resultTitle, resultArtist, resultAlbum;
+    float    resultRGain = 0.0f;
     uint32_t resultGen = 0;
     std::atomic<bool> resultReady{false};
     std::atomic<bool> running{true};
+    // El hilo principal lo actualiza cada frame. Cuando es true el hilo
+    // de metadatos duerme mas entre lecturas para no saturar la SD FAT.
+    std::atomic<bool> audioPlaying{false};
 };
 static MetaJob g_metaJob;
 
@@ -187,9 +232,62 @@ int main() {
     favDB.load();
     catalog.setFavoritesCount(favDB.count());
 
-    Playlist pl;
-    bool  haveMusic  = false;
-    int   activePlIdx = -1;
+    // -- Sesion persistente --
+    static const char* kSessionFile = "sdmc:/3ds/MonPlayer3ds/session.txt";
+
+    struct SessionInfo {
+        std::string folder;
+        std::vector<size_t> order;
+        size_t pos = 0;
+    };
+    auto loadSession = []() -> SessionInfo {
+        SessionInfo si;
+        FILE* sf = fopen(kSessionFile, "r");
+        if (!sf) return si;
+        char line[8192];
+        while (fgets(line, sizeof(line), sf)) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n-1]=='\n'||line[n-1]=='\r')) line[--n]='\0';
+            if (strncmp(line,"playlist=",9)==0) si.folder = line+9;
+            else if (strncmp(line,"pos=",4)==0)
+                si.pos = (size_t)strtoul(line+4, nullptr, 10);
+            else if (strncmp(line,"order=",6)==0) {
+                char* p = line+6;
+                while (*p) {
+                    si.order.push_back((size_t)strtoul(p, &p, 10));
+                    if (*p == ',') ++p;
+                }
+            }
+        }
+        fclose(sf);
+        return si;
+    };
+
+    Playlist pl;        // playlist de reproduccion (controla el audio)
+    Playlist viewPl;    // playlist visible en la lista de canciones
+    bool  haveMusic    = false;
+    bool  haveView     = false;
+    bool  showFilename = (theme.getFloat("settings.show_filename", 0.f) > 0.5f);
+    int   activePlIdx  = -1;   // catalog index del playlist visible
+    int   playingPlIdx = -1;   // catalog index del playlist en reproduccion
+
+    // saveSession necesita pl en scope — se define despues de su declaracion
+    auto saveSession = [&](const std::string& folder) {
+        FILE* sf = fopen(kSessionFile, "w");
+        if (!sf) return;
+        fprintf(sf, "playlist=%s\n", folder.c_str());
+        fprintf(sf, "pos=%zu\n", pl.currentOrderIndex());
+        const auto& ord = pl.order();
+        if (!ord.empty()) {
+            fprintf(sf, "order=");
+            for (size_t i = 0; i < ord.size(); ++i) {
+                if (i) fputc(',', sf);
+                fprintf(sf, "%zu", ord[i]);
+            }
+            fputc('\n', sf);
+        }
+        fclose(sf);
+    };
 
     // Cache de estado "liked" por order-index. Se reconstruye solo cuando cambia
     // la playlist o los favoritos, no cada frame. Elimina 420 allocations/seg.
@@ -198,6 +296,7 @@ int main() {
 
     AudioEngine audio;
     bool audioOk = audio.init();
+    if (!audioOk) logErr("AudioEngine::init() fallo — sin audio");
 
     // -- Variables de scroll libre (declaradas antes de los lambdas) --
     float songScrollF = 0.f, songScrollV = 0.f;
@@ -208,6 +307,7 @@ int main() {
     LightLock_Init(&g_metaJob.lock);
     g_metaJob.running.store(true);
 
+    // Solo encola tracks cuya duracion no este ya en cache.
     auto startDurationScan = [&](){
         uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
         LightLock_Lock(&g_durJob.lock);
@@ -215,17 +315,17 @@ int main() {
         g_durJob.nextIndex = 0;
         g_durJob.workGen = gen;
         const Track* cur = pl.current();
-        if (cur) g_durJob.queue.push_back(cur->path);
+        if (cur && cur->durationSec <= 0)
+            g_durJob.queue.push_back(cur->path);
         for (size_t i = 0; i < pl.size(); ++i) {
             const Track* t = pl.trackAtIndex(i);
-            if (t && (!cur || t->path != cur->path))
+            if (t && (!cur || t->path != cur->path) && t->durationSec <= 0)
                 g_durJob.queue.push_back(t->path);
         }
         LightLock_Unlock(&g_durJob.lock);
     };
 
-    // Encola todas las pistas para cargar titulo/artista/album en segundo plano.
-    // La pista actual va primero para que su metadata aparezca cuanto antes.
+    // Solo encola tracks cuya metadata no este ya en cache.
     auto startMetaScan = [&](){
         uint32_t gen = g_metaJob.generation.fetch_add(1) + 1;
         LightLock_Lock(&g_metaJob.lock);
@@ -233,20 +333,49 @@ int main() {
         g_metaJob.nextIndex = 0;
         g_metaJob.workGen = gen;
         const Track* cur = pl.current();
-        if (cur) g_metaJob.queue.push_back(cur->path);
+        if (cur && !cur->metaCached)
+            g_metaJob.queue.push_back(cur->path);
         for (size_t i = 0; i < pl.size(); ++i) {
             const Track* t = pl.trackAtIndex(i);
-            if (t && (!cur || t->path != cur->path))
+            if (t && (!cur || t->path != cur->path) && !t->metaCached)
+                g_metaJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_metaJob.lock);
+    };
+
+    auto startViewDurationScan = [&](){
+        uint32_t gen = g_durJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_durJob.lock);
+        g_durJob.queue.clear();
+        g_durJob.nextIndex = 0;
+        g_durJob.workGen = gen;
+        for (size_t i = 0; i < viewPl.size(); ++i) {
+            const Track* t = viewPl.trackAtIndex(i);
+            if (t && t->durationSec <= 0)
+                g_durJob.queue.push_back(t->path);
+        }
+        LightLock_Unlock(&g_durJob.lock);
+    };
+
+    auto startViewMetaScan = [&](){
+        uint32_t gen = g_metaJob.generation.fetch_add(1) + 1;
+        LightLock_Lock(&g_metaJob.lock);
+        g_metaJob.queue.clear();
+        g_metaJob.nextIndex = 0;
+        g_metaJob.workGen = gen;
+        for (size_t i = 0; i < viewPl.size(); ++i) {
+            const Track* t = viewPl.trackAtIndex(i);
+            if (t && !t->metaCached)
                 g_metaJob.queue.push_back(t->path);
         }
         LightLock_Unlock(&g_metaJob.lock);
     };
 
     auto rebuildLikedCache = [&]() {
-        size_t n = pl.size();
+        size_t n = viewPl.size();
         songLikedCache.assign(n, false);
         for (size_t i = 0; i < n; ++i) {
-            const Track* t = pl.trackAtOrder(i);
+            const Track* t = viewPl.trackAtOrder(i);
             if (t) songLikedCache[i] = favDB.isLiked(FavoritesDB::pathToKey(t->path));
         }
         songLikedCacheDirty = false;
@@ -260,8 +389,10 @@ int main() {
             uint32_t gen = g_durJob.resultGen;
             g_durJob.resultReady.store(false);
             LightLock_Unlock(&g_durJob.lock);
-            if (gen == g_durJob.workGen && sec > 0)
+            if (gen == g_durJob.workGen && sec > 0) {
                 pl.setDurationForPath(path, sec);
+                viewPl.setDurationForPath(path, sec);
+            }
         }
     };
 
@@ -272,35 +403,65 @@ int main() {
             std::string title  = g_metaJob.resultTitle;
             std::string artist = g_metaJob.resultArtist;
             std::string album  = g_metaJob.resultAlbum;
+            float rgain        = g_metaJob.resultRGain;
             uint32_t gen       = g_metaJob.resultGen;
             g_metaJob.resultReady.store(false);
             LightLock_Unlock(&g_metaJob.lock);
-            if (gen == g_metaJob.workGen)
-                pl.setMetaForPath(path, title, artist, album);
+            if (gen == g_metaJob.workGen) {
+                pl.setMetaForPath(path, title, artist, album, rgain);
+                viewPl.setMetaForPath(path, title, artist, album, rgain);
+            }
         }
     };
 
-    // -- Abre una playlist y reinicia el scroll de canciones --
-    auto openPlaylist = [&](size_t i){
-        const PlaylistEntry* pe = catalog.at(i);
-        if (!pe) return;
+    // Helper: carga una entrada de catalogo en el playlist destino
+    auto loadPE = [&](const PlaylistEntry* pe, Playlist& target) -> bool {
         if (pe->isFavorites) {
             std::vector<std::string> paths;
             favDB.buildPaths(paths);
-            haveMusic = pl.loadFromPaths("Favoritos", paths);
+            return target.loadFromPaths("Favoritos", paths);
+        } else if (pe->isM3U) {
+            return target.loadFromM3U("sdmc:/3ds/MonPlayer3ds/playlists/" + pe->m3uFile);
         } else {
-            haveMusic = pl.load(pe->folder);
+            return target.load(pe->folder);
         }
-        activePlIdx  = (int)i;
-        songScrollF  = 0.f;
-        songScrollV  = 0.f;
-        pl.setRepeat(Playlist::Repeat::All);
-        startMetaScan();
-        startDurationScan();
-        songLikedCacheDirty = true;
-        if (audioOk && haveMusic && pl.current())
-            audio.play(pl.current()->path);
     };
+
+    // -- Abre un playlist para visualizarlo.
+    //    Si no hay audio reproduciendose, tambien carga pl e inicia audio.
+    auto openPlaylist = [&](size_t i){
+        const PlaylistEntry* pe = catalog.at(i);
+        if (!pe) return;
+        bool keepAudio = haveMusic && audioOk && audio.hasTrack();
+
+        // Siempre actualizar la vista
+        viewPl.saveMetaCache();
+        haveView    = loadPE(pe, viewPl);
+        activePlIdx = (int)i;
+        songScrollF = 0.f;
+        songScrollV = 0.f;
+        viewPl.setRepeat(Playlist::Repeat::All);
+        songLikedCacheDirty = true;
+
+        if (!keepAudio) {
+            // Nada reproduciendose: cargar en pl e iniciar audio
+            pl.saveMetaCache();
+            haveMusic    = loadPE(pe, pl);
+            pl.setRepeat(Playlist::Repeat::All);
+            playingPlIdx = (int)i;
+            if (!showFilename) startMetaScan();
+            startDurationScan();
+            if (audioOk && haveMusic && pl.current())
+                audio.play(pl.current()->path);
+            if (pe->isFavorites) saveSession("__favorites__");
+            else saveSession(pe->folder);
+        } else {
+            // Ya hay audio reproduciendose: solo escanear la nueva vista
+            if (!showFilename) startViewMetaScan();
+            startViewDurationScan();
+        }
+    };
+
 
     // -- Barra de botones 320x36 --
     LoadedImage btnBar = loadPngImage("sdmc:/3ds/MonPlayer3ds/icons/buttons.png");
@@ -379,6 +540,9 @@ int main() {
             LightLock_Unlock(&g_durJob.lock);
 
             if (work) {
+                // Ceder la SD al audio antes de leer duracion
+                if (g_metaJob.audioPlaying.load())
+                    svcSleepThread(40 * 1000000LL);
                 int sec = readTrackDurationSec(path);
                 LightLock_Lock(&g_durJob.lock);
                 if (gen == g_durJob.workGen) {
@@ -388,7 +552,8 @@ int main() {
                     g_durJob.resultReady.store(true);
                 }
                 LightLock_Unlock(&g_durJob.lock);
-                svcSleepThread(4 * 1000000LL);
+                svcSleepThread(g_metaJob.audioPlaying.load() ? 35 * 1000000LL
+                                                             :  4 * 1000000LL);
             } else {
                 svcSleepThread(25 * 1000000LL);
             }
@@ -412,8 +577,13 @@ int main() {
             LightLock_Unlock(&g_metaJob.lock);
 
             if (work) {
+                // Si el audio esta sonando, ceder la SD un momento antes de leer
+                // para que el hilo de audio pueda rellenar sus buffers sin cortes.
+                if (g_metaJob.audioPlaying.load())
+                    svcSleepThread(35 * 1000000LL);
+
                 // Esperar a que el resultado anterior sea consumido por el hilo principal.
-                while (g_metaJob.resultReady.load()) svcSleepThread(2 * 1000000LL);
+                while (g_metaJob.resultReady.load()) svcSleepThread(5 * 1000000LL);
 
                 size_t sl  = path.rfind('/');
                 size_t dot = path.rfind('.');
@@ -431,11 +601,14 @@ int main() {
                     g_metaJob.resultTitle  = m.title;
                     g_metaJob.resultArtist = m.artist;
                     g_metaJob.resultAlbum  = m.album;
+                    g_metaJob.resultRGain  = m.replayGainDb;
                     g_metaJob.resultGen    = gen;
                     g_metaJob.resultReady.store(true);
                 }
                 LightLock_Unlock(&g_metaJob.lock);
-                svcSleepThread(3 * 1000000LL);
+                // Pausa post-lectura: deja ventana libre a la SD para el audio
+                svcSleepThread(g_metaJob.audioPlaying.load() ? 30 * 1000000LL
+                                                              :  5 * 1000000LL);
             } else {
                 svcSleepThread(25 * 1000000LL);
             }
@@ -502,6 +675,7 @@ int main() {
         cRowHlPl   = cRowHlSong;
         cBtnNormal = theme.getColor("color.button",     Color(32,32,54)).abgr();
         cBtnActive = cAccent.abgr();
+        showFilename = (theme.getFloat("settings.show_filename", 0.f) > 0.5f);
     };
 
     // Estado del editor de tema
@@ -529,37 +703,39 @@ int main() {
     const float TOP_CONTENT_H = 240.f - TOP_STATUS_H - TOP_PROG_H;  // 208
     const float TOP_PROG_Y    = 240.f - TOP_PROG_H;                  // 222
 
-    // Zona izquierda: caratula (35% = 140px) — tamano y borde desde theme.cfg
-    const float ART_ZONE_W = 144.f;
-    float ART_S      = theme.getFloat("layout.cover_size",   124.f);
-    float ART_RADIUS = theme.getFloat("layout.cover_radius",   6.f);
+    // Zona izquierda: caratula (42% = 168px) — tamano y borde desde theme.cfg
+    const float ART_ZONE_W = 168.f;
+    float ART_S      = theme.getFloat("layout.cover_size",   148.f);
+    float ART_RADIUS = theme.getFloat("layout.cover_radius",   8.f);
     float ART_X      = (ART_ZONE_W - ART_S) * 0.5f;
     float ART_Y      = TOP_CONTENT_Y + (TOP_CONTENT_H - ART_S) * 0.5f;
 
     // Zona derecha: visualizador + info
-    const float INFO_X     = ART_ZONE_W + 4.f;  // 148
-    const float INFO_W     = 400.f - INFO_X - 4.f; // ~248
+    const float INFO_X     = ART_ZONE_W + 4.f;  // 172
+    const float INFO_W     = 400.f - INFO_X - 4.f; // ~224
 
     // Visualizador (20 barras, altura a la mitad, centrado verticalmente)
     const float VIS_BAR_W   = 8.f;
     const float VIS_BAR_GAP = 3.f;
     const float VIS_TOTAL_W = NBARS * VIS_BAR_W + (NBARS-1) * VIS_BAR_GAP; // 217
-    const float VIS_X0      = INFO_X + (INFO_W - VIS_TOTAL_W) * 0.5f;      // ~163
-    const float VIS_H       = 46.f;   // mitad de la altura original (92)
-    const float VIS_Y_BOT   = TOP_CONTENT_Y + 100.f;  // centrado con bloque de texto (~114)
+    const float VIS_X0      = INFO_X + (INFO_W - VIS_TOTAL_W) * 0.5f;
+    const float VIS_H       = 46.f;
+    // Gap uniforme ~11px entre todos los elementos del panel derecho.
+    // Margen top ≈ margen bottom ≈ 23px → layout simétrico en los 208px de contenido.
+    const float VIS_Y_BOT   = TOP_CONTENT_Y + 69.f;   // vis top: y=37, bot: y=83
 
-    // Texto alineado exactamente con la caja de las barras
+    // Texto alineado con la caja de barras, gap uniforme
     const float TEXT_X      = VIS_X0;
     const float TEXT_W      = VIS_TOTAL_W;
-    const float SONG_TITLE_Y = TOP_CONTENT_Y + 108.f;
-    const float SONG_ARST_Y  = TOP_CONTENT_Y + 126.f;
-    const float SONG_ALBUM_Y = TOP_CONTENT_Y + 141.f;
+    const float SONG_TITLE_Y = TOP_CONTENT_Y + 80.f;   // y=94  — 11px bajo visualizador
+    const float SONG_ARST_Y  = TOP_CONTENT_Y + 106.f;  // y=120 — +11px gap
+    const float SONG_ALBUM_Y = TOP_CONTENT_Y + 129.f;  // y=143 — +11px gap
 
 
     // -----------------------------------------------------------------------
     // Constantes de layout - PANTALLA INFERIOR (320x240)
     // -----------------------------------------------------------------------
-    const float HEADER_H       = 16.f;
+    const float HEADER_H       = 18.f;      // +2px: espacio para botones sin desborde
     const float LIST_LINE_H    = 22.f;
     const int   LIST_MAX_LINES = 7;        // 7 * 22 = 154px
     const float LIST_Y0        = HEADER_H; // lista empieza bajo el header
@@ -567,21 +743,21 @@ int main() {
     const float NUM_W          = 24.f;     // ancho columna numero / icono play
 
     // Barra de seek (interactiva)
-    const float SEEK_ZONE_Y = LIST_Y0 + LIST_H + 2.f;  // 172
+    const float SEEK_ZONE_Y = LIST_Y0 + LIST_H + 8.f;  // 180
     const float SEEK_ZONE_H = 22.f;
     const float SEEK_X      = 36.f;
     const float SEEK_Y      = SEEK_ZONE_Y + 8.f;
     const float SEEK_W      = 228.f;
 
-    // Boton saltar a cancion actual (movido al header de canciones)
-    const float JUMP_W = 20.f, JUMP_H = 12.f;
-    const float JUMP_X = 292.f;            // SONG_SB_X(314) - JUMP_W - 2
+    // Boton saltar a cancion actual
+    const float JUMP_W = 20.f, JUMP_H = 13.f;
+    const float JUMP_X = 292.f;
     const float JUMP_Y = (HEADER_H - JUMP_H) * 0.5f;
 
     // Boton de busqueda (lupa), justo a la izquierda del Jump
-    const float SRCH_W = 20.f, SRCH_H = 12.f;
-    const float SRCH_X = JUMP_X - SRCH_W - 2.f;   // 270
-    const float SRCH_Y = JUMP_Y;
+    const float SRCH_W = 28.f, SRCH_H = 13.f;
+    const float SRCH_X = JUMP_X - SRCH_W - 2.f;   // 262
+    const float SRCH_Y = (HEADER_H - SRCH_H) * 0.5f;
 
     // Controles (5 botones)
     const float CTRL_ZONE_Y = SEEK_ZONE_Y + SEEK_ZONE_H + 2.f;  // 202
@@ -628,8 +804,10 @@ int main() {
     bool  showPlCol   = true;
     float plColAnimF  = 1.f;   // 0=oculto, 1=visible
 
-    bool  draggingBar = false;
-    float dragFrac    = 0.f;
+    bool  draggingBar     = false;
+    float dragFrac        = 0.f;
+    bool  nextPreloaded   = false;  // true si ya se llamo setNext() para la pista actual
+    std::string lastGainPath;       // ultima ruta a la que se aplico ReplayGain
 
     // Modal de opciones de cancion
     enum class SongMenuState { None, Main, PlPicker, Loading, Search };
@@ -743,23 +921,26 @@ int main() {
     auto execModalMain = [&](int opt) {
         if (opt == 0) {
             // ---- Like / Unlike ----
-            const Track* mt = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            const Track* mt = viewPl.trackAtOrder((size_t)songMenuTrackIdx);
             if (mt) {
                 std::string key = FavoritesDB::pathToKey(mt->path);
                 bool nowLiked = favDB.toggle(key);
                 catalog.setFavoritesCount(favDB.count());
                 songLikedCacheDirty = true;
-                // Si estamos viendo favoritos, recargamos la lista
+                // Si estamos viendo favoritos, recargamos la vista (y pl si es el mismo)
                 if (activePlIdx >= 0) {
                     const PlaylistEntry* ape = catalog.at((size_t)activePlIdx);
                     if (ape && ape->isFavorites) {
                         std::vector<std::string> paths;
                         favDB.buildPaths(paths);
-                        haveMusic = pl.loadFromPaths("Favoritos", paths);
-                        startDurationScan();
-                        int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                        haveView = viewPl.loadFromPaths("Favoritos", paths);
+                        if (playingPlIdx == activePlIdx)
+                            haveMusic = pl.loadFromPaths("Favoritos", paths);
+                        startViewDurationScan();
+                        if (playingPlIdx == activePlIdx) startDurationScan();
+                        int mx = (int)viewPl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
                         if (songScrollF > (float)mx) { songScrollF=(float)mx; songScrollV=0.f; }
-                        if (songCursor >= (int)pl.size()) songCursor = (int)pl.size()-1;
+                        if (songCursor >= (int)viewPl.size()) songCursor = (int)viewPl.size()-1;
                     }
                 }
                 setToast(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
@@ -806,48 +987,49 @@ int main() {
 
     // Ejecuta la operacion pendiente (llamado DESPUES de C3D_FrameEnd).
     auto doFileOp = [&]() {
-        // Determina si la vista activa es la playlist de favoritos
         bool activeIsFav = (activePlIdx >= 0 && activePlIdx < (int)catalog.size() &&
                             catalog.at((size_t)activePlIdx) &&
                             catalog.at((size_t)activePlIdx)->isFavorites);
 
-        // Guarda el nombre de la carpeta activa para restaurar el indice
-        // despues de que refreshCounts() pueda reordenar/eliminar entradas.
         std::string activeFolder;
         if (!activeIsFav && activePlIdx >= 0 && activePlIdx < (int)catalog.size())
             if (const PlaylistEntry* ae = catalog.at((size_t)activePlIdx))
                 activeFolder = ae->folder;
 
-        // Helper: recarga pl segun si estamos en favoritos o en playlist normal
-        auto reloadActivePl = [&]() {
+        // Helper: recarga viewPl (y pl si esta reproduciendo el mismo playlist)
+        auto reloadActiveView = [&]() {
             if (activeIsFav) {
                 std::vector<std::string> paths;
                 favDB.buildPaths(paths);
-                haveMusic = pl.loadFromPaths("Favoritos", paths);
+                haveView = viewPl.loadFromPaths("Favoritos", paths);
+                if (playingPlIdx == activePlIdx)
+                    haveMusic = pl.loadFromPaths("Favoritos", paths);
             } else {
-                haveMusic = pl.load(activeFolder);
+                haveView = viewPl.load(activeFolder);
+                if (playingPlIdx == activePlIdx)
+                    haveMusic = pl.load(activeFolder);
             }
             songLikedCacheDirty = true;
         };
 
         if (pendingIsDelete) {
             // ---- Eliminar ----
-            const Track* t = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            const Track* t = viewPl.trackAtOrder((size_t)songMenuTrackIdx);
             if (t) {
-                bool wasCur = ((int)pl.currentOrderIndex() == songMenuTrackIdx);
+                bool wasCur = (pl.current() && t->path == pl.current()->path);
                 std::string delKey = FavoritesDB::pathToKey(t->path);
                 if (wasCur && audioOk) audio.stop();
                 remove(t->path.c_str());
-                // Si estaba en favoritos, quitar la referencia
                 if (favDB.isLiked(delKey)) {
                     favDB.toggle(delKey);
                     catalog.setFavoritesCount(favDB.count());
                 }
-                reloadActivePl();
-                startDurationScan();
-                int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                reloadActiveView();
+                startViewDurationScan();
+                if (playingPlIdx == activePlIdx) startDurationScan();
+                int mx = (int)viewPl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
                 if (songScrollF > (float)mx) { songScrollF = (float)mx; songScrollV = 0.f; }
-                if (songCursor >= (int)pl.size()) songCursor = (int)pl.size() - 1;
+                if (songCursor >= (int)viewPl.size()) songCursor = (int)viewPl.size() - 1;
                 if (wasCur && haveMusic && audioOk && pl.current())
                     audio.play(pl.current()->path);
                 refreshCover();
@@ -855,7 +1037,7 @@ int main() {
             }
         } else {
             // ---- Copiar / Mover ----
-            const Track* t = pl.trackAtOrder((size_t)songMenuTrackIdx);
+            const Track* t = viewPl.trackAtOrder((size_t)songMenuTrackIdx);
             if (t && pendingPlIdx >= 0 && pendingPlIdx < (int)catalog.size()) {
                 const PlaylistEntry* dest = catalog.at((size_t)pendingPlIdx);
                 if (dest) {
@@ -867,49 +1049,40 @@ int main() {
                     std::string destDir = "sdmc:/3ds/MonPlayer3ds/playlists/" + destFolder;
                     std::string dstPath = destDir + "/" + fname;
 
-                    bool wasCur     = ((int)pl.currentOrderIndex() == songMenuTrackIdx);
+                    bool wasCur     = (pl.current() && t->path == pl.current()->path);
                     bool wasPlaying = audioOk && !audio.isPaused() && audio.hasTrack();
 
-                    // Guard: destino == origen. Copiar sobre si mismo truncaria el
-                    // archivo a 0 bytes (fopen "wb") y, al mover, lo destruiria.
                     if (dstPath == srcPath || destFolder == activeFolder) {
                         setToast("Destino igual al origen", true);
                     } else if (fileSizeOf(dstPath) >= 0) {
-                        // Ya existe una cancion con ese nombre en el destino.
                         setToast("Ya existe en " + destFolder, true);
                     } else {
-                        // Parar audio solo si la cancion en operacion es la que suena
                         if (wasCur && audioOk) audio.stop();
-
-                        mkdir(destDir.c_str(), 0777);   // defensivo: asegura la carpeta
+                        mkdir(destDir.c_str(), 0777);
                         bool ok = copyFile(srcPath, dstPath);
-
                         if (ok) {
                             if (songMenuIsMove) {
-                                // Mover: actualizar clave de favoritos si aplica
                                 std::string oldKey = FavoritesDB::pathToKey(srcPath);
                                 std::string newKey = FavoritesDB::pathToKey(dstPath);
                                 favDB.updateKey(oldKey, newKey);
                                 catalog.setFavoritesCount(favDB.count());
-                                // Eliminar fuente y recargar playlist activa
                                 remove(srcPath.c_str());
-                                reloadActivePl();
-                                startDurationScan();
-                                int mx = (int)pl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
+                                reloadActiveView();
+                                startViewDurationScan();
+                                if (playingPlIdx == activePlIdx) startDurationScan();
+                                int mx = (int)viewPl.size() - LIST_MAX_LINES; if (mx < 0) mx = 0;
                                 if (songScrollF > (float)mx) { songScrollF=(float)mx; songScrollV=0.f; }
-                                if (songCursor >= (int)pl.size()) songCursor = (int)pl.size()-1;
+                                if (songCursor >= (int)viewPl.size()) songCursor = (int)viewPl.size()-1;
                                 if (wasCur && haveMusic && audioOk && pl.current())
                                     audio.play(pl.current()->path);
                                 setToast("Movido a " + destFolder, false);
                             } else {
-                                // Copiar: restaurar reproduccion (la paramos antes)
                                 if (wasCur && wasPlaying && audioOk && pl.current())
                                     audio.play(pl.current()->path);
                                 setToast("Copiado a " + destFolder, false);
                             }
                             refreshCover();
                         } else {
-                            // Copia fallida: restaurar audio si lo paramos
                             setToast("Error: no se pudo copiar", true);
                             if (wasCur && wasPlaying && audioOk && pl.current())
                                 audio.play(pl.current()->path);
@@ -919,13 +1092,9 @@ int main() {
             }
         }
 
-        // Actualizar conteo de canciones en el catalogo (sin recargar iconos)
         catalog.refreshCounts();
         catalog.setFavoritesCount(favDB.count());
 
-        // Restaurar activePlIdx por nombre de carpeta (refreshCounts puede haber
-        // eliminado entradas con 0 canciones, cambiando los indices).
-        // La entrada de favoritos (idx 0) siempre se conserva.
         if (activeIsFav) {
             activePlIdx = 0;
         } else {
@@ -944,6 +1113,74 @@ int main() {
         songMenuState = SongMenuState::None;
     };
 
+    // Extrae el nombre de archivo sin extension de una ruta.
+    auto filenameStem = [](const std::string& path) -> std::string {
+        size_t sl  = path.rfind('/');
+        size_t dot = path.rfind('.');
+        std::string fn = (sl != std::string::npos) ? path.substr(sl + 1) : path;
+        if (dot != std::string::npos && dot > sl)
+            fn = fn.substr(0, fn.size() - (path.size() - dot));
+        return fn;
+    };
+
+    // Reproduce la cancion en el indice viewIdx de viewPl.
+    // Si viewPl es distinto a pl, sincroniza pl con viewPl antes de reproducir.
+    auto playFromView = [&](int viewIdx) {
+        if (viewIdx < 0 || viewIdx >= (int)viewPl.size()) return;
+        if (activePlIdx != playingPlIdx) {
+            const PlaylistEntry* pe = (activePlIdx >= 0 && activePlIdx < (int)catalog.size())
+                                      ? catalog.at((size_t)activePlIdx) : nullptr;
+            if (!pe) return;
+            pl.saveMetaCache();
+            haveMusic    = loadPE(pe, pl);
+            pl.setRepeat(viewPl.repeat());
+            pl.setShuffle(shuffle);
+            playingPlIdx = activePlIdx;
+            if (!showFilename) startMetaScan();
+            startDurationScan();
+            if (pe->isFavorites) saveSession("__favorites__");
+            else saveSession(pe->folder);
+        }
+        const Track* vt = viewPl.trackAtOrder((size_t)viewIdx);
+        if (!vt) return;
+        const std::string& target = vt->path;
+        for (size_t si = 0; si < pl.size(); ++si) {
+            const Track* pt = pl.trackAtOrder(si);
+            if (pt && pt->path == target) {
+                const Track* t = pl.jumpToOrder(si);
+                if (t && audioOk) { audio.play(t->path); refreshCover(); nextPreloaded = false; }
+                return;
+            }
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // Restaurar ultima sesion (playlist + posicion + orden de shuffle)
+    // -----------------------------------------------------------------------
+    {
+        SessionInfo si = loadSession();
+        if (!si.folder.empty()) {
+            bool restored = false;
+            if (si.folder == "__favorites__") {
+                if (!catalog.empty()) { openPlaylist(0); restored = true; }
+            } else {
+                for (int i = 0; i < (int)catalog.size(); ++i) {
+                    const PlaylistEntry* pe = catalog.at((size_t)i);
+                    if (pe && !pe->isFavorites && pe->folder == si.folder) {
+                        openPlaylist((size_t)i);
+                        restored = true;
+                        break;
+                    }
+                }
+            }
+            // Restaurar orden de shuffle si coincide con el tamano actual
+            if (restored && !si.order.empty()) {
+                pl.setOrder(si.order, si.pos);
+                viewPl.setOrder(si.order, si.pos);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // BUCLE PRINCIPAL
     // -----------------------------------------------------------------------
@@ -956,8 +1193,8 @@ int main() {
 
         // L/R cambian de pista incluso con la tapa cerrada
         if (screen == Screen::Player && haveMusic) {
-            if (kDown & KEY_R) { const Track* t=pl.next(); if(t&&audioOk) audio.play(t->path); songCursor=(int)pl.currentOrderIndex(); }
-            if (kDown & KEY_L) { const Track* t=pl.prev(); if(t&&audioOk) audio.play(t->path); songCursor=(int)pl.currentOrderIndex(); }
+            if (kDown & KEY_R) { const Track* t=pl.next(); if(t&&audioOk) audio.play(t->path); if(activePlIdx==playingPlIdx) songCursor=(int)pl.currentOrderIndex(); nextPreloaded=false; }
+            if (kDown & KEY_L) { const Track* t=pl.prev(); if(t&&audioOk) audio.play(t->path); if(activePlIdx==playingPlIdx) songCursor=(int)pl.currentOrderIndex(); nextPreloaded=false; }
         }
 
         u8 shellState = 1;
@@ -978,6 +1215,22 @@ int main() {
                 const Track* t = pl.next();
                 if (t) audio.play(t->path);
             }
+            // Gapless en lid-closed: pre-cargar siguiente si quedan < 5s
+            if (audioOk && audio.hasTrack()) {
+                double dur = audio.durationSeconds();
+                double pos = audio.positionSeconds();
+                if (dur > 0.0 && (dur - pos) < 5.0 && !nextPreloaded) {
+                    const Track* nxt = pl.peekNext();
+                    if (nxt) audio.setNext(nxt->path);
+                    nextPreloaded = true;
+                }
+            }
+            if (audioOk && audio.trackSwitched()) {
+                audio.clearTrackSwitched();
+                pl.next();
+                nextPreloaded = false;
+            }
+            g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
             refreshCover();
             pollDurations();
             pollMeta();
@@ -992,6 +1245,46 @@ int main() {
             if (headphoneConnected && !hp && !audio.isPaused())
                 audio.togglePause();
             headphoneConnected = hp;
+        }
+
+        // Gapless: pre-cargar siguiente pista cuando quedan ~3s
+        if (audioOk && haveMusic && audio.hasTrack() && !audio.isPaused()) {
+            double dur = audio.durationSeconds();
+            double pos = audio.positionSeconds();
+            if (dur > 0.0 && (dur - pos) < 3.0 && !nextPreloaded) {
+                const Track* nxt = pl.peekNext();
+                if (nxt) audio.setNext(nxt->path);
+                nextPreloaded = true;
+            } else if (dur <= 0.0 || (dur - pos) >= 3.0) {
+                nextPreloaded = false;
+            }
+        }
+
+        // Gapless: el engine cambio de pista sin pasar por finished_ → actualizar UI
+        if (audioOk && audio.trackSwitched()) {
+            audio.clearTrackSwitched();
+            const Track* t = pl.next();
+            if (t) {
+                if (activePlIdx == playingPlIdx) songCursor = (int)pl.currentOrderIndex();
+                refreshCover();
+                startDurationScan();
+            }
+            nextPreloaded = false;
+        }
+
+        // ReplayGain + historial: se ejecutan al detectar cambio de pista activa
+        if (audioOk) {
+            const Track* cur = pl.current();
+            std::string curPath = cur ? cur->path : "";
+            if (curPath != lastGainPath) {
+                if (cur) {
+                    audio.setGain(cur->replayGainDb);
+                    logHistory(cur->title, cur->artist, cur->path);
+                } else {
+                    audio.setGain(0.0f);
+                }
+                lastGainPath = curPath;
+            }
         }
 
         // == THEME EDITOR ==
@@ -1353,10 +1646,9 @@ int main() {
             }
             if ((kDown & KEY_A) && searchCursor >= 0 && searchCursor < srchTotal) {
                 size_t orderIdx = (size_t)searchResults[(size_t)searchCursor];
-                const Track* ts = pl.jumpToOrder(orderIdx);
-                if (ts && audioOk) { audio.play(ts->path); refreshCover(); }
+                playFromView((int)orderIdx);
                 songCursor = (int)orderIdx;
-                int mxs = (int)pl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
+                int mxs = (int)viewPl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
                 songScrollF = clampf((float)((int)orderIdx - LIST_MAX_LINES/2), 0.f, (float)mxs);
                 songMenuState = SongMenuState::None;
                 searchResults.clear();
@@ -1365,17 +1657,25 @@ int main() {
         }
 
         // Cursor: asegura que este dentro de rango
-        { int sz=(int)pl.size();       if(sz==0)songCursor=0; else if(songCursor>=sz)songCursor=sz-1; }
+        { int sz=(int)viewPl.size();   if(sz==0)songCursor=0; else if(songCursor>=sz)songCursor=sz-1; }
         { int ct=(int)catalog.size();  if(ct==0)plCursor=0;   else if(plCursor>=ct) plCursor=ct-1;   }
 
         if (songMenuState == SongMenuState::None && !kAConsumed) {
+            // Y + A: cicla preset del ecualizador
+            if ((kHeld & KEY_Y) && (kDown & KEY_A) && audioOk) {
+                audio.cycleEqPreset();
+                setToast(std::string("EQ: ") + AudioEngine::eqPresetName(audio.eqPreset()), false);
+                kAConsumed = true;
+            }
+
             // Y + D-pad: shuffle / repeat / toggle columna (sin cambios)
-            if ((kHeld & KEY_Y) && (kDown & KEY_DLEFT))  { shuffle = !shuffle; pl.setShuffle(shuffle); songLikedCacheDirty = true; }
+            if ((kHeld & KEY_Y) && (kDown & KEY_DLEFT))  { shuffle = !shuffle; pl.setShuffle(shuffle); viewPl.setShuffle(shuffle); songLikedCacheDirty = true; }
             if ((kHeld & KEY_Y) && (kDown & KEY_DRIGHT)) {
                 auto r = pl.repeat();
                 r = (r==Playlist::Repeat::Off) ? Playlist::Repeat::All :
                     (r==Playlist::Repeat::All) ? Playlist::Repeat::One : Playlist::Repeat::Off;
                 pl.setRepeat(r);
+                viewPl.setRepeat(r);
             }
             if ((kHeld & KEY_Y) && (kDown & KEY_DDOWN))  { showPlCol = !showPlCol; }
             if ((kHeld & KEY_Y) && (kDown & KEY_DUP) && haveMusic) {
@@ -1406,7 +1706,7 @@ int main() {
                 }
                 if (kDown & KEY_DDOWN) {
                     if (playerFocus == 1) {
-                        if (songCursor < (int)pl.size()-1) songCursor++;
+                        if (songCursor < (int)viewPl.size()-1) songCursor++;
                         if (songCursor >= (int)songScrollF + LIST_MAX_LINES)
                             songScrollF = (float)(songCursor - LIST_MAX_LINES + 1);
                     } else {
@@ -1420,23 +1720,24 @@ int main() {
             // A: reproducir cancion del cursor o togglePause si ya es la actual
             if (kDown & KEY_A) {
                 if (playerFocus == 1) {
-                    if (songCursor == (int)pl.currentOrderIndex()) {
+                    bool isCurView = (activePlIdx == playingPlIdx &&
+                                      songCursor == (int)pl.currentOrderIndex());
+                    if (isCurView) {
                         if (audioOk) audio.togglePause();
-                    } else if (songCursor >= 0 && songCursor < (int)pl.size()) {
-                        const Track* t = pl.jumpToOrder((size_t)songCursor);
-                        if (t && audioOk) { audio.play(t->path); refreshCover(); }
+                    } else if (songCursor >= 0 && songCursor < (int)viewPl.size()) {
+                        playFromView(songCursor);
                     }
                 } else {
                     if (plCursor >= 0 && plCursor < (int)catalog.size()) {
                         openPlaylist((size_t)plCursor); refreshCover();
-                        playerFocus = 1; songCursor = 0; songScrollF = 0.f;
+                        playerFocus = 1; songCursor = 0;
                     }
                 }
             }
 
             // X: abre modal para la cancion bajo el cursor
             if (kDown & KEY_X) {
-                if (playerFocus == 1 && songCursor >= 0 && songCursor < (int)pl.size()) {
+                if (playerFocus == 1 && songCursor >= 0 && songCursor < (int)viewPl.size()) {
                     songMenuTrackIdx = songCursor;
                     songMenuState    = SongMenuState::Main;
                     songMenuCursor   = 0;
@@ -1570,7 +1871,7 @@ int main() {
                 }
             } else if (z == TZone::SongSB) {
                 songScrollV=0.f;
-                int tot=(int)pl.size();
+                int tot=(int)viewPl.size();
                 if (tot>LIST_MAX_LINES) {
                     float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
                     float uH=tH-tmH;
@@ -1614,12 +1915,12 @@ int main() {
                 float delta=-dy/LIST_LINE_H;
                 int mx=(int)catalog.size()-LIST_MAX_LINES; if(mx<0)mx=0;
                 plScrollF=clampf(plScrollF+delta,0.f,(float)mx);
-                tzVelocity=delta;
+                tzVelocity=tzVelocity*0.5f+delta*0.5f;  // EMA: suaviza la velocidad
             } else if (tzActive==TZone::SongList && tzMoved) {
                 float delta=-dy/LIST_LINE_H;
-                int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+                int mx=(int)viewPl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
                 songScrollF=clampf(songScrollF+delta,0.f,(float)mx);
-                tzVelocity=delta;
+                tzVelocity=tzVelocity*0.5f+delta*0.5f;
             } else if (tzActive==TZone::PlSB) {
                 int tot=(int)catalog.size();
                 if (tot>LIST_MAX_LINES) {
@@ -1629,7 +1930,7 @@ int main() {
                     plScrollF=t2*(float)(tot-LIST_MAX_LINES);
                 }
             } else if (tzActive==TZone::SongSB) {
-                int tot=(int)pl.size();
+                int tot=(int)viewPl.size();
                 if (tot>LIST_MAX_LINES) {
                     float tH=LIST_H, tmH=fmaxf(14.f,tH*LIST_MAX_LINES/(float)tot);
                     float uH=tH-tmH;
@@ -1659,10 +1960,9 @@ int main() {
                         int sidx = (int)searchScrollF + (tzModalBtn - 20);
                         if (sidx >= 0 && sidx < (int)searchResults.size()) {
                             size_t orderIdx = (size_t)searchResults[(size_t)sidx];
-                            const Track* ts = pl.jumpToOrder(orderIdx);
-                            if (ts && audioOk) { audio.play(ts->path); refreshCover(); }
+                            playFromView((int)orderIdx);
                             songCursor = (int)orderIdx;
-                            int mxs = (int)pl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
+                            int mxs = (int)viewPl.size()-LIST_MAX_LINES; if(mxs<0) mxs=0;
                             songScrollF = clampf((float)((int)orderIdx - LIST_MAX_LINES/2),
                                                  0.f, (float)mxs);
                             songMenuState = SongMenuState::None;
@@ -1674,27 +1974,52 @@ int main() {
             } else if (tzActive==TZone::Ctrl && !tzMoved && tzTapBtn>=0) {
                 auto playCur=[&](){ if(audioOk&&pl.current()) audio.play(pl.current()->path); };
                 switch(tzTapBtn) {
-                    case 0: shuffle=!shuffle; pl.setShuffle(shuffle); songLikedCacheDirty=true; break; // SHF [X]
-                    case 1: if(haveMusic){pl.prev(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
+                    case 0: shuffle=!shuffle; pl.setShuffle(shuffle); viewPl.setShuffle(shuffle); songLikedCacheDirty=true; break;
+                    case 1: if(haveMusic){pl.prev(); playCur(); refreshCover(); if(activePlIdx==playingPlIdx) songCursor=(int)pl.currentOrderIndex();} break;
                     case 2: if(audioOk) audio.togglePause(); break;
-                    case 3: if(haveMusic){pl.next(); playCur(); refreshCover(); songCursor=(int)pl.currentOrderIndex();} break;
-                    case 4: {                                                          // RPT [Y]
+                    case 3: if(haveMusic){pl.next(); playCur(); refreshCover(); if(activePlIdx==playingPlIdx) songCursor=(int)pl.currentOrderIndex();} break;
+                    case 4: {
                         auto r=pl.repeat();
                         r=(r==Playlist::Repeat::Off)?Playlist::Repeat::All:
                           (r==Playlist::Repeat::All)?Playlist::Repeat::One:Playlist::Repeat::Off;
-                        pl.setRepeat(r);
+                        pl.setRepeat(r); viewPl.setRepeat(r);
                     } break;
                 }
             } else if (tzActive==TZone::Progress) {
                 if (audioOk) audio.seekTo(dragFrac * audio.durationSeconds());
                 draggingBar=false;
             } else if (tzActive==TZone::Jump && !tzMoved) {
-                int cur=(int)pl.currentOrderIndex();
-                int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
-                songScrollF=clampf((float)(cur-LIST_MAX_LINES/2),0.f,(float)mx);
-                songScrollV=0.f;
+                // Volver al playlist en reproduccion si se esta viendo otro
+                if (playingPlIdx >= 0 && activePlIdx != playingPlIdx) {
+                    const PlaylistEntry* pe = catalog.at((size_t)playingPlIdx);
+                    if (pe) {
+                        viewPl.saveMetaCache();
+                        haveView    = loadPE(pe, viewPl);
+                        activePlIdx = playingPlIdx;
+                        songCursor  = 0;
+                        songScrollF = 0.f;
+                        songScrollV = 0.f;
+                        viewPl.setRepeat(pl.repeat());
+                        songLikedCacheDirty = true;
+                        startViewMetaScan();
+                        startViewDurationScan();
+                    }
+                }
+                // Centrar la cancion actual en la lista
+                if (haveMusic && pl.current()) {
+                    const std::string& curPath = pl.current()->path;
+                    int cur = 0;
+                    for (size_t si = 0; si < viewPl.size(); ++si) {
+                        const Track* vt = viewPl.trackAtOrder(si);
+                        if (vt && vt->path == curPath) { cur=(int)si; break; }
+                    }
+                    int mx=(int)viewPl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+                    songScrollF=clampf((float)(cur-LIST_MAX_LINES/2),0.f,(float)mx);
+                    songScrollV=0.f;
+                    songCursor=cur;
+                }
             } else if (tzActive==TZone::SearchBtn && !tzMoved) {
-                if (haveMusic && pl.size() > 0) {
+                if (haveView && viewPl.size() > 0) {
                     // Abrir teclado del sistema para ingresar la busqueda
                     SwkbdState swkbd;
                     swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 64);
@@ -1710,8 +2035,8 @@ int main() {
                         // Filtrar: buscar en titulo, artista y album (case-insensitive)
                         std::string qLow = searchQuery;
                         for (auto& c : qLow) c = (char)tolower((unsigned char)c);
-                        for (size_t si = 0; si < pl.size(); ++si) {
-                            const Track* ts = pl.trackAtOrder(si);
+                        for (size_t si = 0; si < viewPl.size(); ++si) {
+                            const Track* ts = viewPl.trackAtOrder(si);
                             if (!ts) continue;
                             auto has = [&](const std::string& s) {
                                 std::string sL = s;
@@ -1730,18 +2055,15 @@ int main() {
                     if (idx>=0 && idx<(int)catalog.size()) {
                         plCursor = idx; playerFocus = 0;
                         openPlaylist((size_t)idx); refreshCover();
-                        songCursor = 0; playerFocus = 1;
+                        playerFocus = 1; songCursor = 0;
                     }
                 } else if (tzMoved) plScrollV=tzVelocity;
             } else if (tzActive==TZone::SongList) {
                 if (!tzMoved && tzTapRow>=0) {
                     int idx=(int)songScrollF+tzTapRow;
-                    if (idx>=0 && idx<(int)pl.size()) {
+                    if (idx>=0 && idx<(int)viewPl.size()) {
                         songCursor = idx; playerFocus = 1;
-                        {
-                            const Track* t=pl.jumpToOrder((size_t)idx);
-                            if (t&&audioOk) { audio.play(t->path); refreshCover(); }
-                        }
+                        playFromView(idx);
                     }
                 } else if (tzMoved) songScrollV=tzVelocity;
             }
@@ -1749,15 +2071,15 @@ int main() {
         }
         touchActivePrev=touchActive;
 
-        // -- Inercia --
-        { int mx=(int)pl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
-          songScrollF+=songScrollV; songScrollV*=0.85f;
-          if(fabsf(songScrollV)<0.01f) songScrollV=0.f;
+        // -- Inercia (decay 0.90 → ~0.5s de deslizamiento) --
+        { int mx=(int)viewPl.size()-LIST_MAX_LINES; if(mx<0)mx=0;
+          songScrollF+=songScrollV; songScrollV*=0.90f;
+          if(fabsf(songScrollV)<0.005f) songScrollV=0.f;
           if(songScrollF<0.f){songScrollF=0.f;songScrollV=0.f;}
           if(songScrollF>(float)mx){songScrollF=(float)mx;songScrollV=0.f;} }
         { int mx=(int)catalog.size()-LIST_MAX_LINES; if(mx<0)mx=0;
-          plScrollF+=plScrollV; plScrollV*=0.85f;
-          if(fabsf(plScrollV)<0.01f) plScrollV=0.f;
+          plScrollF+=plScrollV; plScrollV*=0.90f;
+          if(fabsf(plScrollV)<0.005f) plScrollV=0.f;
           if(plScrollF<0.f){plScrollF=0.f;plScrollV=0.f;}
           if(plScrollF>(float)mx){plScrollF=(float)mx;plScrollV=0.f;} }
 
@@ -1776,8 +2098,14 @@ int main() {
         if (audioOk && audio.finished()) {
             audio.clearFinished();
             const Track* t=pl.next();
-            if (t) { audio.play(t->path); refreshCover(); songCursor=(int)pl.currentOrderIndex(); }
+            if (t) {
+                audio.play(t->path); refreshCover();
+                if (activePlIdx == playingPlIdx) songCursor=(int)pl.currentOrderIndex();
+            }
         }
+        // Actualizar señal de audio para throttle de hilos de fondo
+        g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
+
         refreshCover();
         pollDurations();
         pollMeta();
@@ -1790,7 +2118,15 @@ int main() {
 
         int songScroll = (int)songScrollF;
         int plScroll   = (int)plScrollF;
-        int curSong    = (int)pl.currentOrderIndex();
+        // Buscar la cancion en reproduccion dentro de viewPl para el resaltado de fila
+        int curSong = -1;
+        if (haveMusic && pl.current()) {
+            const std::string& curPath = pl.current()->path;
+            for (size_t si = 0; si < viewPl.size(); ++si) {
+                const Track* vt = viewPl.trackAtOrder(si);
+                if (vt && vt->path == curPath) { curSong = (int)si; break; }
+            }
+        }
 
         // ================================================================
         // DIBUJO - PANTALLA SUPERIOR
@@ -1836,6 +2172,25 @@ int main() {
                     C2D_DrawText(&tx, C2D_WithColor, ix+3.f, 2.f, 0.5f, 0.38f,0.38f, 0xFF101018);
                 }
             }
+        }
+
+        // Preset EQ activo (solo si no es Plano)
+        if (audioOk && audio.eqPreset() != 0) {
+            char eqStr[12]; snprintf(eqStr, sizeof(eqStr), "EQ:%s",
+                                     AudioEngine::eqPresetName(audio.eqPreset()));
+            uiDrawTextEllipsis(textBuf, eqStr, 150.f, 2.f, 70.f, 0.34f,
+                               cBar.abgr() & 0xBBFFFFFF);
+        }
+
+        // Icono auriculares: solo visible cuando estan conectados
+        if (headphoneConnected) {
+            u32 hpCol = cAccent.abgr() & 0xCCFFFFFF;
+            float hx = 130.f, hy = 2.f;
+            C2D_DrawRectSolid(hx+2.f, hy,      0.5f, 8.f,  2.f, hpCol);
+            C2D_DrawRectSolid(hx,     hy+1.f,  0.5f, 2.f,  5.f, hpCol);
+            C2D_DrawRectSolid(hx+10.f,hy+1.f,  0.5f, 2.f,  5.f, hpCol);
+            C2D_DrawCircleSolid(hx+2.f,  hy+7.f, 0.5f, 3.f, hpCol);
+            C2D_DrawCircleSolid(hx+10.f, hy+7.f, 0.5f, 3.f, hpCol);
         }
 
         // Derecha: hora — fecha — icono bateria — porcentaje (de izq a der)
@@ -1903,11 +2258,14 @@ int main() {
         if (haveMusic && pl.current()) {
             const Track* cur = pl.current();
 
-            uiDrawMarquee(textBuf, cur->title,
-                          TEXT_X, SONG_TITLE_Y, TEXT_W, 0.58f,
-                          cText.abgr(), clock);
-
             {
+                std::string dispT = showFilename ? filenameStem(cur->path) : cur->title;
+                uiDrawMarquee(textBuf, dispT,
+                              TEXT_X, SONG_TITLE_Y, TEXT_W, 0.58f,
+                              cText.abgr(), clock);
+            }
+
+            if (!showFilename) {
                 C2D_Text tmp;
                 uiParseText(&tmp, textBuf, "Artista: ");
                 C2D_TextGetDimensions(&tmp, 0.46f, 0.46f, &aLW, &aLH);
@@ -1917,7 +2275,7 @@ int main() {
                               0.46f, cAccent.abgr(), clock);
             }
 
-            {
+            if (!showFilename) {
                 C2D_Text tmp;
                 uiParseText(&tmp, textBuf, "Album: ");
                 C2D_TextGetDimensions(&tmp, 0.43f, 0.43f, &alLW, &alLH);
@@ -1927,11 +2285,35 @@ int main() {
                               0.43f, cDim.abgr(), clock);
             }
 
+            // Formato y bitrate bajo el album
+            {
+                const std::string& cp = cur->path;
+                const char* fmtName = "";
+                size_t dot = cp.rfind('.');
+                if (dot != std::string::npos) {
+                    std::string ext = cp.substr(dot + 1);
+                    for (auto& c : ext) c = (char)tolower((unsigned char)c);
+                    if (ext=="mp3")  fmtName="MP3";
+                    else if (ext=="ogg")  fmtName="OGG";
+                    else if (ext=="opus") fmtName="OPUS";
+                    else if (ext=="flac") fmtName="FLAC";
+                    else if (ext=="wav")  fmtName="WAV";
+                }
+                char fmtStr[32];
+                int bps = audioOk ? audio.bitrateKbps() : 0;
+                if (bps > 0) snprintf(fmtStr, sizeof(fmtStr), "%s \xe2\x80\xa2 %d kbps", fmtName, bps);
+                else         snprintf(fmtStr, sizeof(fmtStr), "%s", fmtName);
+                uiDrawTextEllipsis(textBuf, fmtStr, TEXT_X, SONG_ALBUM_Y + 22.f,
+                                   TEXT_W, 0.36f, cDim.abgr() & 0xAAFFFFFF);
+            }
+
             // Fase 2: fondo solido sobre la zona de cada etiqueta (Z=0.52 > 0.5).
-            C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ARST_Y  - 1.f, 0.52f,
-                              aLW,  aLH  + 2.f, cBgTop.abgr());
-            C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ALBUM_Y - 1.f, 0.52f,
-                              alLW, alLH + 2.f, cBgTop.abgr());
+            if (!showFilename) {
+                C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ARST_Y  - 1.f, 0.52f,
+                                  aLW,  aLH  + 2.f, cBgTop.abgr());
+                C2D_DrawRectSolid(uiSnapCoord(TEXT_X), SONG_ALBUM_Y - 1.f, 0.52f,
+                                  alLW, alLH + 2.f, cBgTop.abgr());
+            }
         } else {
             C2D_Text tx; C2D_TextBufClear(textBuf);
             C2D_TextParse(&tx, textBuf, "Sin musica"); C2D_TextOptimize(&tx);
@@ -1950,12 +2332,26 @@ int main() {
             const LoadedImage& coverToShow = currentCover.ok ? currentCover : defaultCoverImg;
             uiDrawGridTile(coverToShow, ART_X, ART_Y, 0.58f, ART_S, ART_RADIUS, 0xFF30303E, 5.f, 1.f);
         }
+        // Corazon en esquina inferior derecha de la caratula si la cancion esta en favoritos
+        // Mismas proporciones que el icono de favoritos (escala ~0.38)
+        if (haveMusic && pl.current() &&
+            favDB.isLiked(FavoritesDB::pathToKey(pl.current()->path))) {
+            float hcx = ART_X + ART_S - 12.f;
+            float hcy = ART_Y + ART_S - 12.f;
+            C2D_DrawCircleSolid(hcx, hcy, 0.59f, 10.f, C2D_Color32(0, 0, 0, 160));
+            u32 hCol = C2D_Color32(0xCC, 0x50, 0x70, 0xFF);
+            float hx = hcx - 6.f, hy = hcy - 5.f;
+            drawRoundRect(hx,     hy, 0.60f, 7.f, 5.f, 3.f, hCol);
+            drawRoundRect(hx+6.f, hy, 0.60f, 7.f, 5.f, 3.f, hCol);
+            C2D_DrawTriangle(hx-1.f, hy+3.f,  hCol,
+                             hx+13.f, hy+3.f,  hCol,
+                             hx+6.f,  hy+10.f, hCol, 0.61f);
+        }
         C2D_DrawRectSolid(ART_ZONE_W, TOP_CONTENT_Y, 0.60f, 2.f,
                           TOP_CONTENT_H, cSepLine);
 
         // Fase 5: etiquetas estaticas al final con Z maximo (0.62).
-        // Al dibujarse despues de todo lo anterior, siempre quedan por encima.
-        if (haveMusic && pl.current()) {
+        if (haveMusic && pl.current() && !showFilename) {
             C2D_Text lTx;
             uiParseText(&lTx, textBuf, "Artista: ");
             C2D_DrawText(&lTx, C2D_WithColor,
@@ -1977,7 +2373,7 @@ int main() {
 
             const float pbX     = TEXT_X;
             const float pbW     = TEXT_W;
-            const float timeY   = SONG_ALBUM_Y + 16.f;  // justo debajo del texto de album
+            const float timeY   = SONG_ALBUM_Y + 42.f;  // 11px gap tras formato/kbps
             const float barY    = timeY + 11.f;
 
             C2D_Text tx; C2D_TextBufClear(textBuf);
@@ -2056,15 +2452,37 @@ int main() {
             // Seccion derecha: nombre playlist activa + conteo + botones
             float sepX = plColW + (plColW > 1.f ? SEP_COL_W : 0.f);
             float hdrTextX = sepX + 4.f;
-            float hdrTextW = SRCH_X - hdrTextX - 4.f;   // deja espacio para lupa + jump
-            if (haveMusic && activePlIdx >= 0) {
+
+            // Contador "X / Y" solo cuando se ve el playlist en reproduccion
+            if (haveMusic && pl.size() > 0 && activePlIdx == playingPlIdx) {
+                char posStr[24];
+                snprintf(posStr, sizeof(posStr), "%d/%d",
+                         (int)pl.currentOrderIndex() + 1, (int)pl.size());
+                float pw, ph;
+                C2D_Text pt; C2D_TextBufClear(textBuf);
+                C2D_TextParse(&pt, textBuf, posStr); C2D_TextOptimize(&pt);
+                C2D_TextGetDimensions(&pt, 0.36f, 0.36f, &pw, &ph);
+                float posX = SRCH_X - pw - 4.f;
+                C2D_DrawText(&pt, C2D_WithColor, posX, 2.f, 0.4f, 0.36f, 0.36f, cDim.abgr());
+                // El nombre de la playlist usa el espacio hasta el contador
+                float hdrTextW = posX - hdrTextX - 4.f;
+                if (activePlIdx >= 0) {
+                    const PlaylistEntry* ape = catalog.at(activePlIdx);
+                    if (ape) {
+                        const char* plName = ape->isFavorites ? "Favoritos" : ape->folder.c_str();
+                        uiDrawTextEllipsis(textBuf, plName, hdrTextX, 2.f, hdrTextW, 0.38f,
+                                           ape->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
+                                                            : cText.abgr());
+                    }
+                }
+            } else if (activePlIdx >= 0) {
+                float hdrTextW = SRCH_X - hdrTextX - 4.f;
                 const PlaylistEntry* ape = catalog.at(activePlIdx);
                 if (ape) {
                     const char* plName = ape->isFavorites ? "Favoritos" : ape->folder.c_str();
                     char hdrInfo[64];
                     snprintf(hdrInfo, sizeof(hdrInfo), "%s  (%d)", plName, ape->trackCount);
-                    uiDrawTextEllipsis(textBuf, hdrInfo, hdrTextX, 2.f,
-                                       hdrTextW, 0.38f,
+                    uiDrawTextEllipsis(textBuf, hdrInfo, hdrTextX, 2.f, hdrTextW, 0.38f,
                                        ape->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
                                                         : cText.abgr());
                 }
@@ -2202,7 +2620,7 @@ int main() {
         if (songLikedCacheDirty) rebuildLikedCache();
         {
             float listH   = LIST_H;
-            int songTotal = (int)pl.size();
+            int songTotal = (int)viewPl.size();
 
             // Scrollbar
             drawScrollbar(SONG_SB_X, LIST_Y0, 0.45f, SONG_SB_W, listH,
@@ -2218,7 +2636,7 @@ int main() {
             for (int row = 0; row < LIST_MAX_LINES; ++row) {
                 int idx = songScroll + row;
                 if (idx >= songTotal) break;
-                const Track* t = pl.trackAtOrder((size_t)idx);
+                const Track* t = viewPl.trackAtOrder((size_t)idx);
                 if (!t) break;
                 bool isCur    = (idx == curSong);
                 bool isCursor = (idx == songCursor && playerFocus == 1);
@@ -2271,7 +2689,8 @@ int main() {
                                  isCur ? cAccent.abgr() : cDim.abgr());
                 }
 
-                uiDrawTextEllipsis(textBuf, t->title, titleX, ly + 3.f, titleW, 0.42f,
+                std::string dispTitle = showFilename ? filenameStem(t->path) : t->title;
+                uiDrawTextEllipsis(textBuf, dispTitle, titleX, ly + 3.f, titleW, 0.42f,
                                    cText.abgr());
 
                 // Duracion (mismo tamano que titulo)
@@ -2594,6 +3013,8 @@ int main() {
     }
 
     // -- Limpieza --
+    pl.saveMetaCache();
+    viewPl.saveMetaCache();
     g_coverJob.running.store(false);
     g_durJob.running.store(false);
     g_metaJob.running.store(false);

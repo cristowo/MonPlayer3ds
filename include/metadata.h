@@ -14,6 +14,7 @@ struct TrackMeta {
     std::string title;     // vacio si no hay tag -> el caller usa el nombre de archivo
     std::string artist;
     std::string album;
+    float replayGainDb = 0.0f; // REPLAYGAIN_TRACK_GAIN en dB (0 = sin ajuste)
     bool hasTags = false;
 
     // Caratula embebida (si se pidio leerla). Formato original (JPEG/PNG).

@@ -311,6 +311,8 @@ static void applyVorbisComment(const char* comment, TrackMeta& meta) {
     if (strcmp(key, "TITLE")  == 0 && meta.title.empty())  meta.title  = val;
     else if (strcmp(key, "ARTIST") == 0 && meta.artist.empty()) meta.artist = val;
     else if (strcmp(key, "ALBUM")  == 0 && meta.album.empty())  meta.album  = val;
+    else if (strcmp(key, "REPLAYGAIN_TRACK_GAIN") == 0 && meta.replayGainDb == 0.0f)
+        meta.replayGainDb = strtof(val, nullptr);  // ej: "-3.5 dB" -> -3.5
 }
 
 #ifdef HAVE_VORBIS
@@ -585,7 +587,52 @@ int readTrackDurationSec(const std::string& path) {
             fclose(f);
         }
     }
-    // MP3: Xing header o estimacion por bitrate
+    // MP3: Xing/VBRI header (rapido, exacto para VBR) → mpg123_length → bitrate fallback
+    if (dur <= 0.0) {
+        // Intentar leer Xing o VBRI header sin abrir mpg123 (lectura de ~4KB).
+        FILE* fmp = fopen(path.c_str(), "rb");
+        if (fmp) {
+            uint8_t mb[4096];
+            size_t mn = fread(mb, 1, sizeof(mb), fmp);
+            fclose(fmp);
+            size_t mstart = 0;
+            if (mn >= 10 && memcmp(mb, "ID3", 3) == 0)
+                mstart = 10 + synchsafe(mb + 6);
+            for (size_t mi = mstart; mi + 4 <= mn && mi < mstart + 2048; ++mi) {
+                if (mb[mi] != 0xFF || (mb[mi+1] & 0xE0) != 0xE0) continue;
+                uint8_t h1=mb[mi+1], h2=mb[mi+2], h3=mb[mi+3];
+                int ver   = (h1>>3)&3;  // 3=MPEG1 2=MPEG2 0=MPEG2.5
+                int layer = (h1>>1)&3;  // 1=Layer3
+                int srIdx = (h2>>2)&3;
+                int chMode= (h3>>6)&3;  // 3=mono
+                if (layer != 1 || srIdx == 3) continue;
+                static const int kSR[3][3] = {
+                    {44100,48000,32000},{22050,24000,16000},{11025,12000,8000}
+                };
+                int vr = (ver==3)?0:(ver==2)?1:2;
+                int sr = kSR[vr][srIdx];
+                int spf = (ver==3) ? 1152 : 576;
+                // Offset al Xing header dentro del frame
+                int si = (ver==3) ? (chMode==3?17:32) : (chMode==3?9:17);
+                size_t xOff = mi + 4 + si;
+                if (xOff + 12 <= mn &&
+                    (memcmp(mb+xOff,"Xing",4)==0 || memcmp(mb+xOff,"Info",4)==0)) {
+                    uint32_t flags = be32(mb+xOff+4);
+                    if (flags & 0x01) {
+                        uint32_t frames = be32(mb+xOff+8);
+                        if (frames > 0) dur = (double)frames * spf / sr;
+                    }
+                }
+                // VBRI header (Fraunhofer, siempre a offset 32 del frame)
+                size_t vOff = mi + 4 + 32;
+                if (dur <= 0.0 && vOff + 18 <= mn && memcmp(mb+vOff,"VBRI",4)==0) {
+                    uint32_t frames = be32(mb+vOff+14);
+                    if (frames > 0) dur = (double)frames * spf / sr;
+                }
+                break;
+            }
+        }
+    }
     if (dur <= 0.0) {
         int err2 = MPG123_OK;
         mpg123_handle* mh = mpg123_new(nullptr, &err2);
@@ -597,12 +644,10 @@ int readTrackDurationSec(const std::string& path) {
                     if (lenS > 0) {
                         dur = (double)lenS / (double)rate;
                     } else {
-                        struct mpg123_frameinfo fi;
-                        if (mpg123_info(mh, &fi) == MPG123_OK && fi.bitrate > 0) {
-                            struct stat st;
-                            if (stat(path.c_str(), &st)==0 && st.st_size>0)
-                                dur = (double)st.st_size / ((double)fi.bitrate * 125.0);
-                        }
+                        // VBR sin Xing: scan completo para precision maxima
+                        mpg123_scan(mh);
+                        lenS = mpg123_length(mh);
+                        if (lenS > 0) dur = (double)lenS / (double)rate;
                     }
                 }
                 mpg123_close(mh);

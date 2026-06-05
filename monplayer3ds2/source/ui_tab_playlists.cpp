@@ -1,45 +1,40 @@
 #include "ui_tab_playlists.h"
-#include "ui_common.h"   // uiDrawTextEllipsis, uiDrawMarquee, uiDrawRoundRect,
-                         // uiDrawRoundRectBorder, uiSnapCoord, uiFormatTime,
-                         // uiParseText, uiDrawImageAspect
+#include "ui_common.h"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <cctype>
 
 // -----------------------------------------------------------------------
-// Constantes de layout — pestaña "Playlists" (y=24..240, 216px de alto)
+// Layout — pestaña "Playlists" (y=24..240)
 // -----------------------------------------------------------------------
 static const float TAB_Y0   = 24.f;
-
-// Header de sub-vista A (lista de canciones)
 static const float HDR_H    = 20.f;
 static const float HDR_Y    = TAB_Y0;
-
-// Botones del header: [···] izq, [🔍] y [>|] der
-static const float BTN_BACK_X = 4.f,  BTN_BACK_W = 22.f;   // [···]
-static const float BTN_JUMP_X = 274.f, BTN_JUMP_W = 20.f;   // [>|]
-static const float BTN_SRCH_X = 248.f, BTN_SRCH_W = 22.f;   // [🔍]
-
-// Lista de canciones (sub-vista A)
 static const float LIST_Y0  = HDR_Y + HDR_H + 1.f;   // y=45
-static const float LIST_H   = 240.f - LIST_Y0 - 1.f;  // ~194px
+static const float LIST_H   = 240.f - LIST_Y0 - 1.f;
 static const float ROW_H    = 22.f;
-static const int   ROW_VIS  = (int)(LIST_H / ROW_H);  // filas visibles (~8)
+static const int   ROW_VIS  = (int)(LIST_H / ROW_H);
 static const float SB_W     = 5.f;
-static const float SB_X     = 320.f - SB_W - 1.f;
-static const float COL_NUM_W = 26.f;   // ancho columna numero / ▶
-static const float COL_DUR_W = 36.f;   // ancho columna duracion
+static const float SB_X     = 320.f - SB_W - 1.f;    // x=314
+
+// Columna numero/icono play
+static const float COL_NUM_W = 26.f;
+// Columna duracion
+static const float COL_DUR_W = 34.f;
+
+// Header sub-vista A
+static const float BTN_BACK_X = 4.f,  BTN_BACK_W = 22.f;
+static const float BTN_JUMP_X = 274.f, BTN_JUMP_W = 20.f;
+static const float BTN_SRCH_X = 248.f, BTN_SRCH_W = 22.f;
 
 // -----------------------------------------------------------------------
-// Helpers locales
+// Helpers
 // -----------------------------------------------------------------------
-
 static void fillRR(float x, float y, float z, float w, float h, float r, u32 col) {
     uiDrawRoundRect(x, y, z, w, h, r, col, col);
 }
 
-// Scrollbar: track + thumb proporcional, se oculta si total <= visible.
 static void drawScrollbar(float x, float y, float z, float w, float h,
                            float scroll, int total, int visible,
                            u32 trackCol, u32 thumbCol) {
@@ -53,7 +48,6 @@ static void drawScrollbar(float x, float y, float z, float w, float h,
     fillRR(x + 1.f, y + t * (h - thumbH), z + 0.01f, w - 2.f, thumbH, 2.f, thumbCol);
 }
 
-// Extrae el nombre de archivo sin extension.
 static std::string pathStem(const std::string& path) {
     size_t sl = path.rfind('/'), dot = path.rfind('.');
     std::string fn = (sl != std::string::npos) ? path.substr(sl + 1) : path;
@@ -62,13 +56,12 @@ static std::string pathStem(const std::string& path) {
     return fn;
 }
 
-
 // -----------------------------------------------------------------------
 // uiTabPlaylistsUpdate
-// Llamado desde main.cpp cuando la pestaña esta activa.
 // -----------------------------------------------------------------------
 TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
                                         u32                kDown,
+                                        u32                kHeld,
                                         touchPosition      touch,
                                         bool               tJustPressed,
                                         bool               tJustReleased,
@@ -79,7 +72,17 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
     TabPlaylistsResult r{};
     int tx = (int)touch.px, ty = (int)touch.py;
 
-    // Aplicar inercia de scroll
+    // --- Auto-repeat del D-pad arriba/abajo ---
+    // Tras mantener ~0.3s (18 frames), repite cada 4 frames (~15/seg).
+    u32 navHeld = kHeld & (KEY_DUP | KEY_DDOWN);
+    if (navHeld != 0 && navHeld == st.dpadLastHeld) st.dpadRepeatTimer++;
+    else                                            st.dpadRepeatTimer = 0;
+    st.dpadLastHeld = navHeld;
+    bool navRep  = (st.dpadRepeatTimer > 18) && (st.dpadRepeatTimer % 4 == 0);
+    bool navUp   = (kDown & KEY_DUP)   || ((kHeld & KEY_DUP)   && navRep);
+    bool navDown = (kDown & KEY_DDOWN) || ((kHeld & KEY_DDOWN) && navRep);
+
+    // --- Inercia ---
     {
         int mx = viewPlSize - ROW_VIS; if (mx < 0) mx = 0;
         st.songScrollF += st.songScrollV;
@@ -97,50 +100,51 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         if (st.catScrollF > (float)mx) { st.catScrollF = (float)mx; st.catScrollV = 0.f; }
     }
 
-    // ---- D-pad en sub-vista A (lista de canciones) ----
+    // --- D-pad sub-vista A ---
     if (st.subView == 0 && !st.searchOpen) {
-        if (kDown & KEY_DUP) {
+        if (navUp) {
             if (st.songCursor > 0) st.songCursor--;
-            if (st.songCursor < (int)st.songScrollF)
-                st.songScrollF = (float)st.songCursor;
+            if (st.songCursor < (int)st.songScrollF) st.songScrollF = (float)st.songCursor;
         }
-        if (kDown & KEY_DDOWN) {
+        if (navDown) {
             if (st.songCursor < viewPlSize - 1) st.songCursor++;
             if (st.songCursor >= (int)st.songScrollF + ROW_VIS)
                 st.songScrollF = (float)(st.songCursor - ROW_VIS + 1);
         }
         if ((kDown & KEY_A) && st.songCursor >= 0 && st.songCursor < viewPlSize) {
-            r.playSong   = true;
-            r.songOrderIdx = st.songCursor;
+            r.playSong = true; r.songOrderIdx = st.songCursor;
         }
-        if (kDown & KEY_B) {
-            st.subView = 1;   // ir a catalogo
-        }
+        if (kDown & KEY_B) st.subView = 1;
     }
 
-    // ---- D-pad en sub-vista B (catalogo) ----
-    if (st.subView == 1) {
-        if (kDown & KEY_DUP) {
+    // --- D-pad sub-vista B (catalogo) ---
+    // else-if: evita que el mismo KEY_B que cambio a sub-vista B (arriba) se
+    // procese aqui de nuevo y la cierre en el mismo frame.
+    else if (st.subView == 1) {
+        if (navUp) {
             if (st.catCursor > 0) st.catCursor--;
-            if (st.catCursor < (int)st.catScrollF)
-                st.catScrollF = (float)st.catCursor;
+            if (st.catCursor < (int)st.catScrollF) st.catScrollF = (float)st.catCursor;
         }
-        if (kDown & KEY_DDOWN) {
+        if (navDown) {
             if (st.catCursor < catSize - 1) st.catCursor++;
             if (st.catCursor >= (int)st.catScrollF + ROW_VIS)
                 st.catScrollF = (float)(st.catCursor - ROW_VIS + 1);
         }
         if ((kDown & KEY_A) && st.catCursor >= 0 && st.catCursor < catSize) {
-            r.openCatalogEntry = true;
-            r.catalogIdx       = st.catCursor;
-            st.subView         = 0;
+            r.openCatalogEntry = true; r.catalogIdx = st.catCursor; st.subView = 0;
         }
-        if (kDown & KEY_B) {
-            st.subView = 0;   // volver a lista de canciones
+        if (kDown & KEY_B) st.subView = 0;
+        // X = renombrar playlist seleccionado (si no es favoritos)
+        if ((kDown & KEY_X) && st.catCursor >= 0 && st.catCursor < catSize) {
+            r.renamePlaylist = true; r.renamePlIdx = st.catCursor;
+        }
+        // Y = eliminar playlist seleccionado (solo si esta vacio)
+        if ((kDown & KEY_Y) && st.catCursor >= 0 && st.catCursor < catSize) {
+            r.deletePlaylist = true; r.deletePlIdx = st.catCursor;
         }
     }
 
-    // ---- Touch ----
+    // --- Touch inicio ---
     if (tJustPressed) {
         st.touchMoved    = false;
         st.touchStartY   = (float)ty;
@@ -150,17 +154,14 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         st.touchZone     = TabPlaylistsState::TouchZone::None;
 
         if (st.subView == 0) {
-            // Botones del header
             if (ty >= (int)HDR_Y && ty < (int)(HDR_Y + HDR_H)) {
                 if (tx >= (int)BTN_BACK_X && tx < (int)(BTN_BACK_X + BTN_BACK_W))
                     st.subView = 1;
-                if (tx >= (int)BTN_JUMP_X && tx < (int)(BTN_JUMP_X + BTN_JUMP_W))
+                else if (tx >= (int)BTN_JUMP_X && tx < (int)(BTN_JUMP_X + BTN_JUMP_W))
                     r.jumpToCurrent = true;
-                if (tx >= (int)BTN_SRCH_X && tx < (int)(BTN_SRCH_X + BTN_SRCH_W))
+                else if (tx >= (int)BTN_SRCH_X && tx < (int)(BTN_SRCH_X + BTN_SRCH_W))
                     r.openSearch = true;
-            }
-            // Lista de canciones
-            else if (ty >= (int)LIST_Y0 && ty < (int)(LIST_Y0 + LIST_H)) {
+            } else if (ty >= (int)LIST_Y0 && ty < (int)(LIST_Y0 + LIST_H)) {
                 if (tx >= (int)SB_X) {
                     st.touchZone = TabPlaylistsState::TouchZone::SongSB;
                     int tot = viewPlSize;
@@ -178,7 +179,7 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
                 }
             }
         } else {
-            // Sub-vista B: lista del catalogo
+            // Sub-vista B
             if (ty >= (int)LIST_Y0 && ty < (int)(LIST_Y0 + LIST_H)) {
                 if (tx >= (int)SB_X) {
                     st.touchZone = TabPlaylistsState::TouchZone::CatSB;
@@ -191,10 +192,7 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         }
     }
 
-    // --- Touch: arrastre ---
-    // Guard hasTouch: frames de gracia tienen touch.px/py=0,0 y causarian:
-    //   - delta espurio que convierte taps en "movidos" (rompe tap-to-select)
-    //   - scroll involuntario al soltar el dedo
+    // --- Arrastre (solo con toque real) ---
     if (tActive && !tJustPressed) {
         bool hasTouch = (touch.px != 0 || touch.py != 0);
         if (hasTouch) {
@@ -222,7 +220,8 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
                     if (tot > ROW_VIS) {
                         float tmH = fmaxf(14.f, LIST_H * ROW_VIS / (float)tot);
                         float t2 = ((float)ty - LIST_Y0 - tmH * 0.5f) / (LIST_H - tmH);
-                        if (t2 < 0.f) t2 = 0.f; if (t2 > 1.f) t2 = 1.f;
+                        if (t2 < 0.f) t2 = 0.f;
+                        if (t2 > 1.f) t2 = 1.f;
                         st.songScrollF = t2 * (tot - ROW_VIS);
                     }
                 } else if (st.touchZone == TabPlaylistsState::TouchZone::CatSB) {
@@ -230,7 +229,8 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
                     if (tot > ROW_VIS) {
                         float tmH = fmaxf(14.f, LIST_H * ROW_VIS / (float)tot);
                         float t2 = ((float)ty - LIST_Y0 - tmH * 0.5f) / (LIST_H - tmH);
-                        if (t2 < 0.f) t2 = 0.f; if (t2 > 1.f) t2 = 1.f;
+                        if (t2 < 0.f) t2 = 0.f;
+                        if (t2 > 1.f) t2 = 1.f;
                         st.catScrollF = t2 * (tot - ROW_VIS);
                     }
                 }
@@ -238,23 +238,19 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         }
     }
 
-    // --- Touch: soltar ---
+    // --- Soltar ---
     if (tJustReleased) {
         if (!st.touchMoved && st.touchStartRow >= 0) {
             if (st.touchZone == TabPlaylistsState::TouchZone::SongList) {
                 int idx = (int)st.songScrollF + st.touchStartRow;
                 if (idx >= 0 && idx < viewPlSize) {
-                    r.playSong     = true;
-                    r.songOrderIdx = idx;
-                    st.songCursor  = idx;
+                    r.playSong = true; r.songOrderIdx = idx; st.songCursor = idx;
                 }
             } else if (st.touchZone == TabPlaylistsState::TouchZone::CatList) {
                 int idx = (int)st.catScrollF + st.touchStartRow;
                 if (idx >= 0 && idx < catSize) {
-                    r.openCatalogEntry = true;
-                    r.catalogIdx       = idx;
-                    st.catCursor       = idx;
-                    st.subView         = 0;  // ir a lista de canciones de ese playlist
+                    r.openCatalogEntry = true; r.catalogIdx = idx;
+                    st.catCursor = idx; st.subView = 0;
                 }
             }
         } else if (st.touchMoved) {
@@ -272,7 +268,6 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
 
 // -----------------------------------------------------------------------
 // uiTabPlaylistsDraw
-// Llamado desde main.cpp en cada frame cuando la pestaña esta activa.
 // -----------------------------------------------------------------------
 void uiTabPlaylistsDraw(C2D_TextBuf              buf,
                         const TabPlaylistsState& st,
@@ -284,40 +279,39 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
                         const std::vector<bool>& likedCache,
                         bool                     showFilename,
                         float                    clockSec) {
+    (void)clockSec;   // ya no se usa marquee en la lista (truncado con "...")
 
     C2D_DrawRectSolid(0, TAB_Y0, 0.1f, 320.f, 240.f - TAB_Y0, col.bg);
 
-    // ================================================================
-    // SUB-VISTA A — lista de canciones del playlist visible
-    // ================================================================
+    // ====================================================================
+    // SUB-VISTA A — lista de canciones
+    // ====================================================================
     if (st.subView == 0) {
         // Header
         C2D_DrawRectSolid(0, HDR_Y, 0.2f, 320.f, HDR_H, col.panel);
         C2D_DrawRectSolid(0, HDR_Y + HDR_H, 0.25f, 320.f, 1.f, col.sep);
 
-        // Boton [···] volver a catalogo
+        // [···] volver
         uiDrawRoundRectBorder(BTN_BACK_X, HDR_Y + 3.f, 0.3f,
-                              BTN_BACK_W, HDR_H - 6.f, 3.f,
-                              col.panel, col.sep, 1.f);
+                              BTN_BACK_W, HDR_H - 6.f, 3.f, col.panel, col.sep, 1.f);
         uiDrawTextEllipsis(buf, "...", BTN_BACK_X + 4.f, HDR_Y + 4.f,
                            BTN_BACK_W, 0.38f, col.dim, 0.4f);
 
-        // Nombre del playlist activo (entre los botones)
+        // Nombre del playlist activo
         {
             const PlaylistEntry* pe = (activePlIdx >= 0) ? catalog.at(activePlIdx) : nullptr;
             const char* plName = pe ? (pe->isFavorites ? "Favoritos" : pe->folder.c_str()) : "";
             float nameX = BTN_BACK_X + BTN_BACK_W + 4.f;
             float nameW = BTN_SRCH_X - nameX - 4.f;
-            u32 nameCol = (pe && pe->isFavorites) ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
-                                                  : col.text;
+            u32 nameCol = (pe && pe->isFavorites) ? C2D_Color32(0xFF,0x80,0xA0,0xFF) : col.text;
             uiDrawTextEllipsis(buf, plName, nameX, HDR_Y + 4.f, nameW, 0.40f, nameCol, 0.3f);
         }
 
-        // Boton busqueda [🔍]
+        // [🔍]
         bool srchActive = st.searchOpen;
         u32 srchBg = srchActive ? col.accent : 0xFF252535u;
         fillRR(BTN_SRCH_X, HDR_Y + 3.f, 0.3f, BTN_SRCH_W, HDR_H - 6.f, 3.f, srchBg);
-        {   // icono lupa: circulo + mango
+        {
             u32 ic = srchActive ? 0xFF101018u : col.text;
             float scx = BTN_SRCH_X + 7.f, scy = HDR_Y + 9.f;
             C2D_DrawCircleSolid(scx, scy, 0.4f, 4.f, ic);
@@ -325,17 +319,20 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
             C2D_DrawRectSolid(scx+2.f, scy+2.5f, 0.4f, 2.f, 5.f, ic);
         }
 
-        // Boton saltar [>|]
+        // [>|]
         fillRR(BTN_JUMP_X, HDR_Y + 3.f, 0.3f, BTN_JUMP_W, HDR_H - 6.f, 3.f, 0xFF252535u);
-        uiDrawTextEllipsis(buf, ">|", BTN_JUMP_X + 3.f, HDR_Y + 4.f,
-                           BTN_JUMP_W, 0.36f, col.dim, 0.4f);
+        uiDrawTextEllipsis(buf, ">|", BTN_JUMP_X + 3.f, HDR_Y + 4.f, BTN_JUMP_W, 0.36f, col.dim, 0.4f);
 
         // Lista de canciones
-        int songTotal = (int)viewPl.size();
+        int songTotal  = (int)viewPl.size();
         int songScroll = (int)st.songScrollF;
 
         drawScrollbar(SB_X, LIST_Y0, 0.45f, SB_W, LIST_H,
                       st.songScrollF, songTotal, ROW_VIS, col.sep, col.accent);
+
+        // Anchos de columnas (duracion al lado del scrollbar, titulo ocupa el resto)
+        float titleX = 4.f + COL_NUM_W + 4.f;
+        float titleW = SB_X - titleX - COL_DUR_W - 4.f;
 
         for (int row = 0; row < ROW_VIS; ++row) {
             int idx = songScroll + row;
@@ -348,47 +345,41 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
             bool isCursor = (idx == st.songCursor);
             bool isLiked  = (idx < (int)likedCache.size() && likedCache[(size_t)idx]);
 
-            // Fondo fila activa
+            // Fondos a z bajo; el contenido (texto/iconos) va a z alto encima.
             if (isCur)
-                fillRR(1.f, ry + 1.f, 0.3f, SB_X - 3.f, ROW_H - 2.f, 3.f, col.rowActive);
-
-            // Borde cursor D-pad
+                fillRR(1.f, ry + 1.f, 0.2f, SB_X - 2.f, ROW_H - 2.f, 3.f, col.rowActive);
             if (isCursor)
-                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.35f,
-                                      SB_X - 3.f, ROW_H - 2.f, 3.f,
-                                      0x00000000u, col.accent, 1.f);
-
-            // Barra de favorito (linea rosada izq)
+                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.25f, SB_X - 2.f, ROW_H - 2.f,
+                                      3.f, 0x00000000u, col.accent, 1.f);
             if (isLiked)
-                C2D_DrawRectSolid(1.f, ry + 3.f, 0.5f, 2.f, ROW_H - 6.f,
+                C2D_DrawRectSolid(1.f, ry + 3.f, 0.3f, 2.f, ROW_H - 6.f,
                                   C2D_Color32(0xFF, 0x70, 0x90, 0xFF));
 
-            // Numero o icono ▶
-            {
+            // Numero, o triangulo de play procedural si es la cancion actual (z=0.6)
+            if (isCur) {
+                float pcx = 4.f + COL_NUM_W - 9.f;
+                float pcy = ry + ROW_H * 0.5f;
+                C2D_DrawTriangle(pcx, pcy-4.f, col.accent, pcx, pcy+4.f, col.accent,
+                                 pcx+6.f, pcy, col.accent, 0.6f);
+            } else {
                 char num[12]; snprintf(num, sizeof(num), "%d", idx + 1);
                 C2D_Text nt; C2D_TextBufClear(buf);
-                C2D_TextParse(&nt, buf, isCur ? "\xe2\x96\xb6" : num);
+                C2D_TextParse(&nt, buf, num);
                 C2D_TextOptimize(&nt);
                 float nw, nh; C2D_TextGetDimensions(&nt, 0.42f, 0.42f, &nw, &nh);
                 C2D_DrawText(&nt, C2D_WithColor,
                              uiSnapCoord(4.f + COL_NUM_W - nw - 2.f),
                              uiSnapCoord(ry + (ROW_H - nh) * 0.5f),
-                             0.5f, 0.42f, 0.42f,
-                             isCur ? col.accent : col.dim);
+                             0.6f, 0.42f, 0.42f, col.dim);
             }
 
-            // Titulo (o nombre de archivo)
+            // Titulo: truncado con "..." (z=0.6, siempre encima del fondo).
+            // Sin marquee/scissor en la lista: el scissor hace C2D_Flush en medio
+            // del bucle y el depth buffer descartaba texto de forma intermitente.
             std::string dispTitle = showFilename ? pathStem(t->path) : t->title;
-            float titleX = 4.f + COL_NUM_W + 4.f;
-            float titleW = SB_X - titleX - COL_DUR_W - 4.f;
-            if (isCur)
-                uiDrawMarquee(buf, dispTitle, titleX, ry + 4.f,
-                              titleW, 0.42f, col.text, clockSec);
-            else
-                uiDrawTextEllipsis(buf, dispTitle, titleX, ry + 4.f,
-                                   titleW, 0.42f, col.text, 0.5f);
+            uiDrawTextEllipsis(buf, dispTitle, titleX, ry + 4.f, titleW, 0.42f, col.text, 0.6f);
 
-            // Duracion
+            // Duracion (z=0.6)
             char dur[12]; uiFormatTime(dur, sizeof(dur), (double)t->durationSec);
             C2D_Text dx; C2D_TextBufClear(buf);
             if (uiParseText(&dx, buf, dur)) {
@@ -396,21 +387,18 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
                 C2D_DrawText(&dx, C2D_WithColor,
                              uiSnapCoord(SB_X - dw - 3.f),
                              uiSnapCoord(ry + (ROW_H - dh) * 0.5f),
-                             0.5f, 0.40f, 0.40f,
-                             isCur ? col.dim : 0xFF525260u);
+                             0.6f, 0.40f, 0.40f, isCur ? col.dim : 0xFF525260u);
             }
         }
 
-        if (songTotal == 0) {
+        if (songTotal == 0)
             uiDrawTextEllipsis(buf, "Lista vacia", 10.f,
-                               LIST_Y0 + LIST_H * 0.4f, 300.f,
-                               0.46f, col.dim);
-        }
+                               LIST_Y0 + LIST_H * 0.4f, 300.f, 0.46f, col.dim);
     }
 
-    // ================================================================
+    // ====================================================================
     // SUB-VISTA B — catalogo de playlists
-    // ================================================================
+    // ====================================================================
     else {
         // Header
         C2D_DrawRectSolid(0, HDR_Y, 0.2f, 320.f, HDR_H, col.panel);
@@ -435,12 +423,12 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
             bool isCursor = (idx == st.catCursor);
 
             if (isActive)
-                fillRR(1.f, ry + 1.f, 0.3f, SB_X - 3.f, ROW_H - 2.f, 3.f, col.rowActive);
+                fillRR(1.f, ry + 1.f, 0.3f, SB_X - 2.f, ROW_H - 2.f, 3.f, col.rowActive);
             if (isCursor)
-                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.35f, SB_X - 3.f, ROW_H - 2.f,
+                uiDrawRoundRectBorder(1.f, ry + 1.f, 0.35f, SB_X - 2.f, ROW_H - 2.f,
                                       3.f, 0x00000000u, col.accent, 1.f);
 
-            // Icono o corazon (favoritos)
+            // Icono
             float iconX = 4.f, iconY = ry + 4.f;
             if (pe->isFavorites) {
                 u32 hcol = isActive ? col.accent : C2D_Color32(0xCC,0x50,0x70,0xFF);
@@ -456,15 +444,13 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
             }
 
             // Nombre
-            const std::string& name = pe->isFavorites
-                                      ? (const std::string&)std::string("Favoritos")
-                                      : pe->folder;
+            const std::string& name = pe->isFavorites ? std::string("Favoritos") : pe->folder;
             u32 nameCol = pe->isFavorites ? C2D_Color32(0xFF,0x80,0xA0,0xFF)
                          : isActive ? col.accent : col.text;
             uiDrawTextEllipsis(buf, name, iconX + 18.f, ry + 4.f,
                                SB_X - iconX - 56.f, 0.42f, nameCol, 0.5f);
 
-            // Conteo de canciones
+            // Conteo
             char cnt[8]; snprintf(cnt, sizeof(cnt), "%d", pe->trackCount);
             C2D_Text cx; C2D_TextBufClear(buf);
             if (uiParseText(&cx, buf, cnt)) {
@@ -473,6 +459,15 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
                              uiSnapCoord(SB_X - cw - 4.f),
                              uiSnapCoord(ry + (ROW_H - ch) * 0.5f),
                              0.5f, 0.38f, 0.38f, col.dim);
+            }
+        }
+
+        // Hint de teclas (X=Renombrar, Y=Eliminar) en el borde inferior
+        {
+            float hy = LIST_Y0 + LIST_H - 13.f;
+            if (hy > LIST_Y0) {
+                uiDrawTextEllipsis(buf, "X=Renombrar   Y=Eliminar (vacio)",
+                                   8.f, hy, 300.f, 0.32f, col.dim & 0x88FFFFFFu, 0.5f);
             }
         }
     }

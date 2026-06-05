@@ -24,6 +24,7 @@ struct TopStatus {
     bool battCharging;
     char timeStr[12];     // "HH:MM\0"
     char dateStr[12];     // "DD/MM\0"
+    int  sleepRemainMin = 0;  // minutos restantes del sleep timer (0 = apagado)
 };
 
 // Colores del tema necesarios para la pantalla superior.
@@ -45,6 +46,16 @@ struct TopVisualizer {
     float phase[N]; // fase de animacion
 };
 
+// Aspecto de la caratula (editable desde el editor de tema).
+struct TopLayout {
+    float coverSize    = 180.f;  // lado de la caratula
+    float coverRadius  = 8.f;    // radio de esquinas
+    float coverPad     = 4.f;    // grosor del marco (relleno entre contorno e imagen)
+    float coverOutline = 1.5f;   // grosor del contorno (linea exterior)
+    u32   coverFillCol = 0xFF000000;  // color del marco (relleno)
+    u32   coverOutlineCol = 0xFF4D4949; // color del contorno
+};
+
 // Dibuja la pantalla superior completa.
 //   buf        — TextBuf de citro2d (1024 glifos, compartido con bottom).
 //   status     — informacion de status bar.
@@ -60,6 +71,7 @@ struct TopVisualizer {
 void uiTopDraw(C2D_TextBuf        buf,
                const TopStatus&   status,
                const TopColors&   colors,
+               const TopLayout&   layout,
                const LoadedImage& cover,
                const Track*       cur,
                float              trackPos,

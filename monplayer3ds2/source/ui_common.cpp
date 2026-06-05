@@ -149,6 +149,15 @@ void uiTopScissor(float x, float y, float w, float h) {
     C3D_SetScissor(GPU_SCISSOR_NORMAL, lx, ly, hx, hy);
 }
 
+void uiBotScissor(float x, float y, float w, float h) {
+    C2D_Flush();
+    u32 lx = (u32)floorf(y);
+    u32 hx = (u32)ceilf(y + h);
+    u32 ly = (u32)floorf(320.0f - x - w);
+    u32 hy = (u32)ceilf(320.0f - x);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, lx, ly, hx, hy);
+}
+
 void uiClearScissor() {
     C2D_Flush();
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -191,10 +200,8 @@ void uiDrawRoundRectBorder(float x, float y, float z, float w, float h, float r,
 
 void uiDrawGridTile(const LoadedImage& img, float x, float y, float z,
                     float size, float radius, u32 placeholderBg,
-                    float totalPad, float borderLineW) {
-    const u32 frameFill = 0xFF000000;
-    const u32 frameBord = 0xFF4D4949;
-
+                    float totalPad, float borderLineW,
+                    u32 frameFill, u32 frameBord) {
     uiDrawRoundRectBorder(x, y, z, size, size, radius, frameFill, frameBord, borderLineW);
 
     const float ix = x + totalPad;

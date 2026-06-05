@@ -54,6 +54,10 @@ struct TabPlaylistsState {
     int   touchStartRow = -1;    // fila tocada al inicio del gesto
     enum class TouchZone { None, SongList, SongSB, CatList, CatSB,
                            BtnBack, BtnSearch, BtnJump } touchZone = TouchZone::None;
+
+    // Auto-repeat del D-pad: al mantener arriba/abajo, repite tras una pausa.
+    int   dpadRepeatTimer = 0;   // frames manteniendo la misma direccion
+    u32   dpadLastHeld    = 0;
 };
 
 // Colores del tema para esta pestaña.
@@ -76,6 +80,11 @@ struct TabPlaylistsResult {
     int      songOrderIdx     = -1;    // indice de orden en viewPl
     bool     jumpToCurrent    = false; // centrar en la cancion actual
     bool     openSearch       = false; // abrir teclado de sistema
+    // Gestion de playlists
+    bool     renamePlaylist   = false; // X en catalogo → teclado → rename
+    int      renamePlIdx      = -1;
+    bool     deletePlaylist   = false; // Y en catalogo → rmdir
+    int      deletePlIdx      = -1;
 };
 
 // Procesa input. viewPlSize se usa para clamping de scroll.
@@ -88,6 +97,7 @@ struct TabPlaylistsResult {
 //   curSongRow  — fila del track actual en viewPl (-1 si no esta).
 TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState&      st,
                                         u32                     kDown,
+                                        u32                     kHeld,
                                         touchPosition           touch,
                                         bool                    tJustPressed,
                                         bool                    tJustReleased,

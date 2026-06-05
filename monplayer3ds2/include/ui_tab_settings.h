@@ -25,6 +25,7 @@
 struct AppSettings {
     bool showFilename       = false;  // settings.show_filename
     bool resumeOnHeadphone  = false;  // settings.resume_on_headphone
+    bool savePlaybackPos    = false;  // settings.save_playback_pos
     int  eqPreset           = 0;      // 0-5 (igual que AudioEngine::eqPreset)
 };
 

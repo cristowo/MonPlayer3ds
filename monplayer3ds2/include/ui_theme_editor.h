@@ -22,6 +22,11 @@ struct ThemeEditorState {
     int  scroll   = 0;
     int  comp     = 0;    // componente activo: 0=R 1=G 2=B
     bool modified = false;
+    // Scroll tactil por arrastre de la lista
+    float scrollF      = 0.f;   // posicion de scroll suave (en filas)
+    float touchStartY  = 0.f;
+    float touchLastY   = 0.f;
+    bool  touchMoved   = false;
 };
 
 // Carga los parametros del tema actual (o defaults si no hay archivo).

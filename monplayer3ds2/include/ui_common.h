@@ -42,9 +42,10 @@ void uiDrawMarquee(C2D_TextBuf buf, const std::string& text,
                    float x, float y, float maxWidth, float scale,
                    u32 color, float clockSec, float speedPxSec = 36.0f);
 
-// Scissor para pantalla superior (coordenadas logicas 2D, 400x240).
-// Llama C2D_Flush internamente antes de cambiar el estado.
+// Scissor para pantalla superior (400x240) o inferior (320x240).
+// Llama C2D_Flush internamente antes de cambiar el estado GPU.
 void uiTopScissor(float x, float y, float w, float h);
+void uiBotScissor(float x, float y, float w, float h);
 void uiClearScissor();
 
 // Dibuja imagen manteniendo aspecto dentro de un cuadrado (letterbox).
@@ -59,8 +60,10 @@ void uiDrawCoverPlaceholder(float x, float y, float z, float size,
 void uiDrawRoundRectBorder(float x, float y, float z, float w, float h, float r,
                            u32 fillCol, u32 borderCol, float borderW);
 
-// Icono estilo rejilla: marco negro + borde #49494D. totalPad = distancia borde->imagen;
-// borderLineW = grosor visible del borde #49494D (debe ser <= totalPad).
+// Icono estilo rejilla: marco (relleno) + contorno (linea). totalPad = distancia
+// contorno->imagen; borderLineW = grosor del contorno. frameFill/frameBord
+// permiten personalizar los colores (por defecto negro + #49494D).
 void uiDrawGridTile(const LoadedImage& img, float x, float y, float z,
                     float size, float radius, u32 placeholderBg,
-                    float totalPad, float borderLineW);
+                    float totalPad, float borderLineW,
+                    u32 frameFill = 0xFF000000, u32 frameBord = 0xFF4D4949);

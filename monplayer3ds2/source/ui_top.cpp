@@ -18,11 +18,8 @@ static const float LEFT_W     = 196.f;   // zona caratula
 static const float RIGHT_X    = LEFT_W + 2.f;  // separador de 2px
 static const float RIGHT_W    = 400.f - RIGHT_X;  // ~202px
 
-// Caratula: centrada en la zona izquierda con margen uniforme
-static const float COVER_SIZE = 180.f;
-static const float COVER_X    = (LEFT_W - COVER_SIZE) * 0.5f;   // ~8px
-static const float COVER_Y    = CONTENT_Y + (CONTENT_H - COVER_SIZE) * 0.5f;
-static const float COVER_R    = 8.f;   // radio esquinas
+// Caratula: el tamaño/radio/borde vienen del TopLayout (editor de tema).
+// Solo la zona disponible es fija; la posicion se centra en el draw.
 
 // Panel derecho: columna de texto + visualizador + barra de progreso
 // Todo en x=[RIGHT_X+6 .. RIGHT_X+RIGHT_W-6]
@@ -82,6 +79,12 @@ static void drawHeadphoneIcon(float x, float y, float z, u32 col) {
     C2D_DrawCircleSolid(x+10.f, y+7.f, z, 3.f, col);      // almohadilla der
 }
 
+// Icono de luna creciente (disco tallado por otro disco del color de fondo).
+static void drawMoonIcon(float cx, float cy, float z, float r, u32 col, u32 bg) {
+    C2D_DrawCircleSolid(cx, cy, z, r, col);
+    C2D_DrawCircleSolid(cx + r*0.45f, cy - r*0.35f, z+0.01f, r*0.85f, bg);
+}
+
 // Extrae el nombre de archivo sin extension de una ruta completa.
 static std::string pathStem(const std::string& path) {
     size_t sl  = path.rfind('/');
@@ -99,6 +102,7 @@ static std::string pathStem(const std::string& path) {
 void uiTopDraw(C2D_TextBuf        buf,
                const TopStatus&   status,
                const TopColors&   colors,
+               const TopLayout&   layout,
                const LoadedImage& cover,
                const Track*       cur,
                float              trackPos,
@@ -107,6 +111,15 @@ void uiTopDraw(C2D_TextBuf        buf,
                bool               showFn,
                bool               liked,
                float              clockSec) {
+
+    // Caratula: tamaño/posicion dinamicos desde el layout (editor de tema).
+    float coverSize = layout.coverSize;
+    if (coverSize < 32.f)  coverSize = 32.f;
+    if (coverSize > 192.f) coverSize = 192.f;   // cabe en la zona izquierda
+    const float COVER_SIZE = coverSize;
+    const float COVER_X    = (LEFT_W - COVER_SIZE) * 0.5f;
+    const float COVER_Y    = CONTENT_Y + (CONTENT_H - COVER_SIZE) * 0.5f;
+    const float COVER_R    = layout.coverRadius;
 
     // ---- Fondo ----
     C2D_DrawRectSolid(0, 0, 0.1f, 400.f, 240.f, colors.bg);
@@ -118,14 +131,24 @@ void uiTopDraw(C2D_TextBuf        buf,
     C2D_DrawRectSolid(0, STATUS_H - 1.f, 0.2f, 400.f, 1.f, colors.sep);
 
     // Izquierda: icono auriculares (solo si conectados)
+    float lx = 4.f;
     if (status.headphone) {
         u32 hpCol = colors.accent & 0xCCFFFFFF;
-        drawHeadphoneIcon(4.f, 1.f, 0.4f, hpCol);
+        drawHeadphoneIcon(lx, 1.f, 0.4f, hpCol);
+        lx += 18.f;
+    }
+
+    // Izquierda: sleep timer activo → luna + minutos restantes
+    if (status.sleepRemainMin > 0) {
+        u32 mCol = colors.accent & 0xDDFFFFFF;
+        drawMoonIcon(lx + 5.f, 6.f, 0.4f, 5.f, mCol, colors.panel);
+        char st[12]; snprintf(st, sizeof(st), "%dm", status.sleepRemainMin);
+        uiDrawTextEllipsis(buf, st, lx + 12.f, 2.f, 40.f, 0.36f, mCol, 0.4f);
     }
 
     // Centro: fecha + hora
     {
-        char center[20];
+        char center[32];
         snprintf(center, sizeof(center), "%s   %s", status.dateStr, status.timeStr);
         C2D_Text tc; C2D_TextBufClear(buf);
         C2D_TextParse(&tc, buf, center); C2D_TextOptimize(&tc);
@@ -168,9 +191,11 @@ void uiTopDraw(C2D_TextBuf        buf,
     // SECCION DERECHA — informacion de cancion (z=0.5, debajo de mascaras)
     // ================================================================
     if (cur) {
-        // Titulo
-        std::string title = showFn ? pathStem(cur->path) : cur->title;
-        uiDrawMarquee(buf, title, TX, Y_TITLE, TW, 0.50f, colors.text, clockSec);
+        // Titulo (z=0.5 — las mascaras de la seccion siguiente lo recortaran)
+        {
+            std::string title = showFn ? pathStem(cur->path) : cur->title;
+            uiDrawMarquee(buf, title, TX, Y_TITLE, TW, 0.50f, colors.text, clockSec);
+        }
 
         if (!showFn) {
             // Artista
@@ -205,8 +230,11 @@ void uiTopDraw(C2D_TextBuf        buf,
                            0.50f, colors.dim);
     }
 
-    // ---- Mascaras de overflow (z=0.55): clips el texto que desborde del panel ----
-    // Solo cubren las areas FUERA del panel de texto (no la zona de la caratula).
+    // ---- Mascaras de overflow (z=0.55) ----
+    // Izquierda: cubre el marquee que se desplace hacia la zona de la caratula.
+    // La caratula se dibuja despues en z=0.58, quedando encima de esta mascara.
+    C2D_DrawRectSolid(0,       CONTENT_Y, 0.55f, TX,             CONTENT_H, colors.bg);
+    // Derecha: cubre texto que desborde a la derecha del panel.
     C2D_DrawRectSolid(TX + TW, CONTENT_Y, 0.55f, 400.f - TX - TW, CONTENT_H, colors.bg);
     // Re-dibujar separador encima de las mascaras
     C2D_DrawRectSolid(LEFT_W, CONTENT_Y, 0.56f, 2.f, CONTENT_H, colors.sep);
@@ -218,7 +246,8 @@ void uiTopDraw(C2D_TextBuf        buf,
     if (cover.ok) {
         uiDrawGridTile(cover, COVER_X, COVER_Y, 0.58f,
                        COVER_SIZE, COVER_R,
-                       colors.panel, 4.f, 1.5f);
+                       colors.panel, layout.coverPad, layout.coverOutline,
+                       layout.coverFillCol, layout.coverOutlineCol);
     } else {
         uiDrawCoverPlaceholder(COVER_X, COVER_Y, 0.58f, COVER_SIZE,
                                colors.panel, colors.accent);

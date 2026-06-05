@@ -38,6 +38,7 @@ static const Item kItems[] = {
     { ItemKind::Section,  "Reproduccion",         nullptr },
     { ItemKind::Toggle,   "Nombre de archivo",    "Muestra el nombre del archivo en lugar del tag ID3" },
     { ItemKind::Toggle,   "Reanudar con auriculares", "Reanuda al conectar auriculares" },
+    { ItemKind::Toggle,   "Guardar posicion",     "Reanuda la cancion donde se dejo al salir" },
     { ItemKind::Section,  "Ecualizador",          nullptr },
     { ItemKind::EqPreset, "Preset EQ",            nullptr },
     { ItemKind::Section,  "Apariencia",           nullptr },
@@ -47,8 +48,8 @@ static const Item kItems[] = {
     { ItemKind::Shortcut, "A",                    "Play / Pausa" },
     { ItemKind::Shortcut, "B",                    "Volver / Salir sub-vista" },
     { ItemKind::Shortcut, "X",                    "Toggle favorito" },
-    { ItemKind::Shortcut, "\xe2\x97\x84\xe2\x96\xba (D-pad)",  "Cambiar pestana" },
-    { ItemKind::Shortcut, "\xe2\x96\xb2\xe2\x96\xbc (D-pad)",  "Navegar lista" },
+    { ItemKind::Shortcut, "D-pad < >",  "Cambiar pestana" },
+    { ItemKind::Shortcut, "D-pad ^ v",  "Navegar lista" },
     { ItemKind::Shortcut, "START",                "Salir de la app" },
     { ItemKind::Shortcut, "SELECT",               "Abrir editor de tema" },
     { ItemKind::Section,  "Acerca de",            nullptr },
@@ -70,13 +71,11 @@ static float totalListH() {
     return h;
 }
 
-// Items interactivos del toggle: indice 0=showFilename, 1=resumeOnHeadphone
-// EqPreset: indice 2
-// Action (editor de tema): indice 3
-static const int ITEM_IDX_SHOWFN   = 1;  // indice en kItems[]
+static const int ITEM_IDX_SHOWFN   = 1;
 static const int ITEM_IDX_RESUME   = 2;
-static const int ITEM_IDX_EQPRESET = 4;
-static const int ITEM_IDX_THEME    = 6;
+static const int ITEM_IDX_SAVEPOS  = 3;
+static const int ITEM_IDX_EQPRESET = 5;   // +1 por el nuevo toggle
+static const int ITEM_IDX_THEME    = 7;   // +1
 
 // -----------------------------------------------------------------------
 static void fillRR(float x, float y, float z, float w, float h, float r, u32 col) {
@@ -151,17 +150,22 @@ TabSettingsResult uiTabSettingsUpdate(TabSettingsState&   st,
         st.touchVelocity = 0.f;
     }
     if (tJustReleased && !st.touchMoved) {
-        // Tap en un item: determinar cual
+        // Usar la posicion donde SE PRESIONO (touchStartY), no donde se soltó.
+        // En el frame de tJustReleased, touch.py = 0 (frame de gracia).
+        int tapY = (int)st.touchStartY;
         float acc = 0.f;
         for (int i = 0; i < kNItems; ++i) {
             float h = itemHeight(kItems[i]);
             float screenY = LIST_Y0 + acc - st.scrollF;
-            if ((float)ty >= screenY && (float)ty < screenY + h) {
+            if ((float)tapY >= screenY && (float)tapY < screenY + h) {
                 if (i == ITEM_IDX_SHOWFN) {
                     r.newSettings.showFilename = !cur.showFilename;
                     r.settingsChanged = true;
                 } else if (i == ITEM_IDX_RESUME) {
                     r.newSettings.resumeOnHeadphone = !cur.resumeOnHeadphone;
+                    r.settingsChanged = true;
+                } else if (i == ITEM_IDX_SAVEPOS) {
+                    r.newSettings.savePlaybackPos = !cur.savePlaybackPos;
                     r.settingsChanged = true;
                 } else if (i == ITEM_IDX_EQPRESET) {
                     r.cycleEq = true;
@@ -210,6 +214,7 @@ void uiTabSettingsDraw(C2D_TextBuf             buf,
         else if (it.kind == ItemKind::Toggle) {
             bool val = (i == ITEM_IDX_SHOWFN)  ? settings.showFilename
                      : (i == ITEM_IDX_RESUME)   ? settings.resumeOnHeadphone
+                     : (i == ITEM_IDX_SAVEPOS)  ? settings.savePlaybackPos
                      : false;
 
             C2D_DrawRectSolid(0, screenY + h - 1.f, 0.25f, 320.f, 1.f, col.sep);
@@ -237,17 +242,23 @@ void uiTabSettingsDraw(C2D_TextBuf             buf,
             const char* pName = AudioEngine::eqPresetName(eqPreset);
             uiDrawTextEllipsis(buf, pName, 155.f, screenY + 5.f,
                                120.f, 0.42f, col.accent, 0.4f);
-            // Flecha indicando que es clickable
-            uiDrawTextEllipsis(buf, "\xe2\x96\xb6", 296.f, screenY + 5.f,
-                               18.f, 0.38f, col.dim, 0.4f);
+            // Triangulo "clickable" procedural (la fuente no tiene flechas)
+            {
+                float ax = 300.f, ay = screenY + ITEM_H*0.5f;
+                C2D_DrawTriangle(ax, ay-4.f, col.dim, ax, ay+4.f, col.dim,
+                                 ax+5.f, ay, col.dim, 0.5f);
+            }
         }
         else if (it.kind == ItemKind::Action) {
             C2D_DrawRectSolid(0, screenY + h - 1.f, 0.25f, 320.f, 1.f, col.sep);
             uiDrawTextEllipsis(buf, it.label, 8.f, screenY + 5.f,
                                260.f, 0.42f, col.text, 0.4f);
-            // Flecha →
-            uiDrawTextEllipsis(buf, "\xe2\x86\x92", 296.f, screenY + 5.f,
-                               18.f, 0.40f, col.accent, 0.4f);
+            // Triangulo "abrir" procedural (acento)
+            {
+                float ax = 300.f, ay = screenY + ITEM_H*0.5f;
+                C2D_DrawTriangle(ax, ay-4.f, col.accent, ax, ay+4.f, col.accent,
+                                 ax+5.f, ay, col.accent, 0.5f);
+            }
         }
         else if (it.kind == ItemKind::Shortcut) {
             C2D_DrawRectSolid(0, screenY + h - 1.f, 0.25f, 320.f, 1.f, col.sep);

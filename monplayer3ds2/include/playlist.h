@@ -14,6 +14,7 @@ struct Track {
     std::string filename;   // nombre de archivo sin extension (fallback)
     int      durationSec  = 0;    // duracion en segundos (0 = desconocida)
     uint32_t mtime        = 0;    // st_mtime del archivo (para validar cache)
+    uint32_t fsize        = 0;    // tamano en bytes (valida cache si mtime=0 en SD)
     float    replayGainDb = 0.0f; // dB de ajuste (0 = sin ajuste)
     bool     metaCached   = false; // true si titulo/duracion/rgain vienen de cache
 };

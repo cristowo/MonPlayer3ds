@@ -18,9 +18,11 @@
 #include <vector>
 #include <cmath>
 #include <atomic>
+#include <algorithm>
 #include <time.h>
 #include <sys/stat.h>
 #include <cstring>
+#include <unistd.h>   // rmdir
 
 // Modulos reutilizados de v1
 #include "theme.h"
@@ -251,13 +253,13 @@ int main() {
 
     bool showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
     bool resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
+    bool savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
 
-    // Lambda para recargar colores y ajustes tras guardar el tema
-    // Llamada desde el bloque del editor de tema en el bucle principal.
     auto reloadTheme = [&]() {
         theme.load("default");
         showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
         resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
+        savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
     };
 
     // -----------------------------------------------------------------------
@@ -289,14 +291,26 @@ int main() {
 
     bool shuffle       = false;
     bool nextPreloaded = false;
+    bool scanPending   = false;  // hay escaneo de fondo sin persistir en cache
     std::string lastGainPath;   // ultima ruta a la que se aplico ReplayGain
+
+    // Sleep timer (gestionado aqui para que cuente en cualquier pestaña y con
+    // la tapa cerrada). sleepMins = preset activo (0=off); sleepFrames cuenta atras.
+    int  sleepMins   = 0;
+    int  sleepFrames = 0;
 
     // -----------------------------------------------------------------------
     // Sesion persistente (session.txt)
     // -----------------------------------------------------------------------
     static const char* kSessionFile = "sdmc:/3ds/MonPlayer3ds/session.txt";
 
-    struct SessionInfo { std::string folder; std::vector<size_t> order; size_t pos = 0; };
+    struct SessionInfo {
+        std::string folder;
+        std::vector<size_t> order;
+        size_t pos = 0;
+        float  posSecs = 0.f;   // posicion en segundos (0=no guardada)
+        bool   shuffle = false; // estado de shuffle al guardar
+    };
 
     auto loadSession = []() -> SessionInfo {
         SessionInfo si;
@@ -306,9 +320,13 @@ int main() {
         while (fgets(line, sizeof(line), sf)) {
             size_t n = strlen(line);
             while (n > 0 && (line[n-1]=='\n'||line[n-1]=='\r')) line[--n]='\0';
-            if (strncmp(line,"playlist=",9)==0) si.folder = line+9;
+            if      (strncmp(line,"playlist=",9)==0) si.folder = line+9;
             else if (strncmp(line,"pos=",4)==0)
                 si.pos = (size_t)strtoul(line+4, nullptr, 10);
+            else if (strncmp(line,"pos_secs=",9)==0)
+                si.posSecs = (float)atof(line+9);
+            else if (strncmp(line,"shuffle=",8)==0)
+                si.shuffle = (atoi(line+8) != 0);
             else if (strncmp(line,"order=",6)==0) {
                 char* p = line+6;
                 while (*p) { si.order.push_back((size_t)strtoul(p,&p,10)); if(*p==',')++p; }
@@ -318,12 +336,16 @@ int main() {
         return si;
     };
 
-    // Guarda el playlist que esta reproduciendo (pl) para restaurar en la proxima sesion.
+    // Guarda la sesion del playlist en reproduccion (pl). Incluye pos en
+    // segundos y estado de shuffle solo si "guardar posicion" esta activo.
     auto saveSession = [&](const std::string& folder) {
         FILE* sf = fopen(kSessionFile, "w");
         if (!sf) return;
         fprintf(sf, "playlist=%s\n", folder.c_str());
         fprintf(sf, "pos=%zu\n", pl.currentOrderIndex());
+        fprintf(sf, "shuffle=%d\n", shuffle ? 1 : 0);
+        if (savePlaybackPos && audioOk && audio.hasTrack())
+            fprintf(sf, "pos_secs=%.2f\n", (float)audio.positionSeconds());
         const auto& ord = pl.order();
         if (!ord.empty()) {
             fprintf(sf, "order=");
@@ -653,10 +675,15 @@ int main() {
         }
     };
 
+    // Posicion pendiente de seek al restaurar sesion (debe declararse antes de playFromView)
+    float pendingSeekSecs = 0.f;
+    // Pausar la cancion una vez cargada (restaurar sesion en pausa). No se puede
+    // pausar justo tras play() porque el hilo de audio resetea paused_ al abrir.
+    bool  pendingPauseOnLoad = false;
+
     // -----------------------------------------------------------------------
     // playFromView: reproduce la cancion viewIdx de viewPl.
     // Si viewPl es distinto a pl, sincroniza pl con viewPl antes.
-    // Declarado despues de que todas las lambdas que captura ya existen.
     // -----------------------------------------------------------------------
     auto playFromView = [&](int viewIdx) {
         if (viewIdx < 0 || viewIdx >= (int)viewPl.size()) return;
@@ -683,7 +710,10 @@ int main() {
                 const Track* t = pl.jumpToOrder(si);
                 if (t && audioOk) {
                     audio.play(t->path);
-                    haveMusic = true;   // el usuario inicio reproduccion explicitamente
+                    haveMusic = true;
+                    // El usuario eligio cancion: cancelar seek/pausa de restauracion.
+                    pendingSeekSecs = 0.f;
+                    pendingPauseOnLoad = false;
                     refreshCover();
                     nextPreloaded = false;
                 }
@@ -700,8 +730,8 @@ int main() {
     TabSettingsState  tabSettings{};
     ThemeEditorState  teState{};
 
-    int  activeTab   = TAB_PLAYLISTS;  // iniciar en la seleccion de playlists
-    bool inThemeEditor = false;     // true mientras el editor de tema esta abierto
+    int  activeTab     = TAB_PLAYLISTS;
+    bool inThemeEditor = false;
 
     // -----------------------------------------------------------------------
     // Estado de la barra de estado superior
@@ -746,8 +776,11 @@ int main() {
     Toast toast{};
 
     // -----------------------------------------------------------------------
-    // Restaurar sesion: cargar la vista del ultimo playlist pero NO iniciar
-    // audio. El usuario elige explicitamente que reproducir.
+    // Restaurar sesion.
+    //  - Siempre: cargar la vista del ultimo playlist (viewPl).
+    //  - Si "guardar posicion" esta activo: ademas cargar pl, restaurar el
+    //    orden de shuffle y la posicion, y dejar la cancion CARGADA EN PAUSA
+    //    en el segundo guardado. El usuario solo tiene que dar play.
     // -----------------------------------------------------------------------
     {
         SessionInfo si = loadSession();
@@ -757,16 +790,41 @@ int main() {
                 if (!pe) continue;
                 bool match = pe->isFavorites ? (si.folder == "__favorites__")
                                              : (pe->folder == si.folder);
-                if (match) {
-                    viewPl.saveMetaCache();
-                    haveView    = loadPE(pe, viewPl);
-                    activePlIdx = i;
-                    viewPl.setRepeat(Playlist::Repeat::All);
-                    songLikedCacheDirty = true;
-                    startViewMetaScan();
-                    startViewDurationScan();
-                    break;
+                if (!match) continue;
+
+                viewPl.saveMetaCache();
+                haveView    = loadPE(pe, viewPl);
+                activePlIdx = i;
+                viewPl.setRepeat(Playlist::Repeat::All);
+                songLikedCacheDirty = true;
+                startViewMetaScan();
+                startViewDurationScan();
+
+                if (savePlaybackPos) {
+                    // Cargar tambien pl y restaurar reproduccion (en pausa).
+                    haveMusic    = loadPE(pe, pl);
+                    playingPlIdx = i;
+                    shuffle      = si.shuffle;
+                    pl.setShuffle(shuffle);
+                    viewPl.setShuffle(shuffle);
+                    pl.setRepeat(Playlist::Repeat::All);
+                    // Restaurar el orden de shuffle exacto y la posicion guardada.
+                    if (!si.order.empty()) {
+                        pl.setOrder(si.order, si.pos);
+                        viewPl.setOrder(si.order, si.pos);
+                    }
+                    if (haveMusic && audioOk && pl.current()) {
+                        audio.play(pl.current()->path);
+                        pendingPauseOnLoad = true;    // pausar al cargar (en el loop)
+                        refreshCover();
+                        startMetaScan();
+                        startDurationScan();
+                        if (si.posSecs > 1.f) pendingSeekSecs = si.posSecs;
+                        // Mostrar la pestaña Actual ya que hay cancion cargada.
+                        activeTab = TAB_PLAYER;
+                    }
                 }
+                break;
             }
         }
     }
@@ -780,6 +838,18 @@ int main() {
         u32 kHeld = hidKeysHeld();
 
         if ((kDown & KEY_START) && !inThemeEditor) break;
+
+        // ---- Sleep timer: cuenta atras cada frame (cualquier pestaña / tapa) ----
+        // Al llegar a 0 pausa el audio. Se ejecuta antes del manejo de tapa para
+        // que siga contando aunque la consola este cerrada reproduciendo.
+        if (sleepFrames > 0) {
+            sleepFrames--;
+            if (sleepFrames == 0) {
+                sleepMins = 0;
+                if (audioOk && !audio.isPaused()) audio.togglePause();
+            }
+        }
+        topStatus.sleepRemainMin = (sleepFrames > 0) ? (sleepFrames + 3599) / 3600 : 0;
 
         // ---- L/R: anterior/siguiente incluso con tapa cerrada ----
         if (haveMusic) {
@@ -886,6 +956,15 @@ int main() {
                 audio.setGain(cur ? cur->replayGainDb : 0.f);
                 if (cur) logHistory(cur->title, cur->artist, cur->path);
                 lastGainPath = curPath;
+                // Guardar sesion al cambiar de cancion: cubre el apagado abrupto
+                // (sin pasar por START). No se guarda durante la restauracion
+                // (seek/pausa pendiente) para no sobrescribir pos_secs con 0.
+                if (savePlaybackPos && cur && playingPlIdx >= 0 &&
+                    playingPlIdx < (int)catalog.size() &&
+                    pendingSeekSecs <= 1.f && !pendingPauseOnLoad) {
+                    const PlaylistEntry* ppe = catalog.at((size_t)playingPlIdx);
+                    if (ppe) saveSession(ppe->isFavorites ? "__favorites__" : ppe->folder);
+                }
             }
         }
 
@@ -900,6 +979,42 @@ int main() {
         refreshCover();
         pollDurations();
         pollMeta();
+
+        // ---- Restaurar sesion: pausar y hacer seek una vez cargado el track ----
+        // Se espera a que el decoder abra (hasTrack + duracion conocida).
+        if ((pendingPauseOnLoad || pendingSeekSecs > 1.f) &&
+            audioOk && audio.hasTrack() && audio.durationSeconds() > 0.0) {
+            if (pendingSeekSecs > 1.f) {
+                audio.seekTo((double)pendingSeekSecs);
+                pendingSeekSecs = 0.f;
+            }
+            if (pendingPauseOnLoad) {
+                if (!audio.isPaused()) audio.togglePause();
+                pendingPauseOnLoad = false;
+            }
+        }
+
+        // ---- Auto-guardar cache al terminar el escaneo de fondo ----
+        // Persistir cuando ambas colas se vacian evita perder los metadatos si
+        // la consola se apaga sin salir limpiamente.
+        {
+            bool durIdle, metaIdle;
+            LightLock_Lock(&g_durJob.lock);
+            durIdle = (g_durJob.nextIndex >= g_durJob.queue.size());
+            LightLock_Unlock(&g_durJob.lock);
+            LightLock_Lock(&g_metaJob.lock);
+            metaIdle = (g_metaJob.nextIndex >= g_metaJob.queue.size());
+            LightLock_Unlock(&g_metaJob.lock);
+
+            if (!durIdle || !metaIdle) {
+                scanPending = true;          // hay trabajo en curso
+            } else if (scanPending) {
+                // El escaneo acaba de completarse: persistir y no repetir.
+                pl.saveMetaCache();
+                viewPl.saveMetaCache();
+                scanPending = false;
+            }
+        }
 
         // ---- Estado de audio para UI ----
         bool  playing  = audioOk && !audio.isPaused() && audio.hasTrack();
@@ -930,7 +1045,7 @@ int main() {
                 snprintf(topStatus.timeStr, sizeof(topStatus.timeStr),
                          "%02d:%02d", lt->tm_hour, lt->tm_min);
                 snprintf(topStatus.dateStr, sizeof(topStatus.dateStr),
-                         "%02d/%02d", lt->tm_mday, lt->tm_mon+1);
+                         "%02d/%02d", lt->tm_mday & 0xFF, (lt->tm_mon+1) & 0xFF);
             }
         }
 
@@ -1005,13 +1120,28 @@ int main() {
         TopColors topColors{ cBgTop.abgr(), cPanel, cSep,
                              cText.abgr(), cAccent.abgr(), cDim.abgr(), cBar.abgr() };
 
+        // Layout de la caratula (editable desde el editor de tema).
+        TopLayout topLayout;
+        topLayout.coverSize       = theme.getFloat("layout.cover_size",    180.f);
+        topLayout.coverRadius     = theme.getFloat("layout.cover_radius",    8.f);
+        topLayout.coverPad        = theme.getFloat("layout.cover_border",    4.f);
+        topLayout.coverOutline    = theme.getFloat("layout.cover_outline",  1.5f);
+        topLayout.coverFillCol    = theme.getColor("color.cover_fill",    Color(0,0,0)).abgr();
+        topLayout.coverOutlineCol = theme.getColor("color.cover_outline", Color(77,73,73)).abgr();
+
+        // Colores de boton derivados del tema:
+        //  - inactivo: relleno color.button, borde color.separator
+        //  - activo:   relleno = acento oscurecido, borde = acento
+        Color cAccDark((uint8_t)(cAccent.r/4), (uint8_t)(cAccent.g/4),
+                       (uint8_t)(cAccent.b/4), 255);
         PlayerColors playerColors{
             cBgBot.abgr(), cPanel, cSep,
             cText.abgr(), cDim.abgr(), cAccent.abgr(),
             cBar.abgr(), cSep,
-            cBtn, C2D_Color32(0x4C,0x4D,0x51,0xFF),
-            C2D_Color32(0x25,0x38,0x37,0xFF),
-            C2D_Color32(0x64,0xD6,0xB6,0xFF)
+            cBtn,            // btnFill   (inactivo)
+            cSep,            // btnBorder (inactivo)
+            cAccDark.abgr(), // btnOnFill (activo)
+            cAccent.abgr()   // btnOnBorder (activo)
         };
 
         PlaylistsColors plColors{
@@ -1025,7 +1155,6 @@ int main() {
         };
 
         // ---- Update de la pestana activa ----
-
         if (activeTab == TAB_PLAYER) {
             TabPlayerResult res = uiTabPlayerUpdate(
                 tabPlayer, kDown, touch, tJustPressed, tJustReleased, touchActive);
@@ -1070,8 +1199,20 @@ int main() {
             }
             if (res.seekDone && audioOk)
                 audio.seekTo((double)(res.seekFrac * trackLen));
+            if (res.cycleSleepTimer) {
+                // Ciclar: 0 → 15 → 30 → 45 → 60 → 0 minutos
+                static const int kOpts[] = {0, 15, 30, 45, 60};
+                static const int kN = (int)(sizeof(kOpts)/sizeof(kOpts[0]));
+                int idx = 0;
+                for (int i = 0; i < kN; ++i) if (kOpts[i] == sleepMins) { idx = (i+1) % kN; break; }
+                sleepMins   = kOpts[idx];
+                sleepFrames = sleepMins * 60 * 60;   // min * seg * fps
+                if (sleepMins > 0)
+                    toast.set(std::string("Apagado en ") + std::to_string(sleepMins) + " min", false);
+                else
+                    toast.set("Temporizador apagado", false);
+            }
             if (res.exitApp) {
-                // Volver al selector: ir a pestaña playlists sub-vista B
                 activeTab = TAB_PLAYLISTS;
                 tabPlaylists.subView = 1;
             }
@@ -1089,7 +1230,7 @@ int main() {
             }
 
             TabPlaylistsResult res = uiTabPlaylistsUpdate(
-                tabPlaylists, kDown, touch, tJustPressed, tJustReleased, touchActive,
+                tabPlaylists, kDown, kHeld, touch, tJustPressed, tJustReleased, touchActive,
                 (int)viewPl.size(), (int)catalog.size(), curSongRow);
 
             if (res.openCatalogEntry && res.catalogIdx >= 0) {
@@ -1127,6 +1268,51 @@ int main() {
                 tabPlaylists.songCursor  = cur;
                 tabPlaylists.subView     = 0;
             }
+            if (res.renamePlaylist && res.renamePlIdx >= 0) {
+                const PlaylistEntry* pe = catalog.at((size_t)res.renamePlIdx);
+                if (pe && !pe->isFavorites && !pe->isM3U) {
+                    SwkbdState swkbd;
+                    swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 32);
+                    swkbdSetHintText(&swkbd, pe->folder.c_str());
+                    swkbdSetValidation(&swkbd, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+                    char nameBuf[33] = {};
+                    SwkbdButton btn = swkbdInputText(&swkbd, nameBuf, sizeof(nameBuf));
+                    if (btn == SWKBD_BUTTON_RIGHT && nameBuf[0]) {
+                        std::string base = "sdmc:/3ds/MonPlayer3ds/playlists/";
+                        std::string oldPath = base + pe->folder;
+                        std::string newPath = base + nameBuf;
+                        ::rename(oldPath.c_str(), newPath.c_str());
+                        std::string newName = nameBuf;
+                        catalog.scan(); catalog.setFavoritesCount(favDB.count());
+                        // Actualizar indices tras el rescan
+                        activePlIdx = playingPlIdx = -1;
+                        for (int i = 0; i < (int)catalog.size(); ++i) {
+                            const PlaylistEntry* e = catalog.at((size_t)i);
+                            if (e && !e->isFavorites && e->folder == newName) {
+                                activePlIdx = i; break;
+                            }
+                        }
+                        songLikedCacheDirty = true;
+                        toast.set("Playlist renombrado", false);
+                    }
+                }
+            }
+            if (res.deletePlaylist && res.deletePlIdx >= 0) {
+                const PlaylistEntry* pe = catalog.at((size_t)res.deletePlIdx);
+                if (pe && !pe->isFavorites && !pe->isM3U && pe->trackCount == 0) {
+                    std::string dir = "sdmc:/3ds/MonPlayer3ds/playlists/" + pe->folder;
+                    if (rmdir(dir.c_str()) == 0) {
+                        if (activePlIdx  == res.deletePlIdx) { activePlIdx  = -1; haveView = false; }
+                        if (playingPlIdx == res.deletePlIdx) { playingPlIdx = -1; haveMusic = false; }
+                        catalog.scan(); catalog.setFavoritesCount(favDB.count());
+                        toast.set("Playlist eliminado", false);
+                    } else {
+                        toast.set("No se pudo eliminar", true);
+                    }
+                } else if (pe && pe->trackCount > 0) {
+                    toast.set("Elimina las canciones primero", true);
+                }
+            }
             if (res.openSearch) {
                 // Teclado del sistema para buscar
                 if (viewPl.size() > 0) {
@@ -1161,7 +1347,7 @@ int main() {
         }
 
         else if (activeTab == TAB_SETTINGS) {
-            AppSettings curSettings{ showFilename, resumeOnHeadphone, audio.eqPreset() };
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos, audio.eqPreset() };
 
             TabSettingsResult res = uiTabSettingsUpdate(
                 tabSettings, curSettings, kDown, touch,
@@ -1170,22 +1356,31 @@ int main() {
             if (res.settingsChanged) {
                 showFilename      = res.newSettings.showFilename;
                 resumeOnHeadphone = res.newSettings.resumeOnHeadphone;
-                // Persistir en theme.cfg via ThemeEditor: actualizar el param
-                // y llamar a teSave. Alternativa ligera: escribir manualmente.
-                FILE* sf = fopen("sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg", "r+");
-                // Simplificado: reescribir el archivo de configuracion completo.
-                // Se delega a reloadTheme() que ya sabe leer, y la escritura
-                // ocurre cuando el usuario abre el editor de tema y guarda.
-                // Para que sea inmediato, escribimos solo los ajustes nuevos.
-                {
-                    FILE* f = fopen("sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg", "a");
-                    if (f) {
-                        fprintf(f, "settings.show_filename = %d\n", showFilename ? 1 : 0);
-                        fprintf(f, "settings.resume_on_headphone = %d\n", resumeOnHeadphone ? 1 : 0);
-                        fclose(f);
+                savePlaybackPos   = res.newSettings.savePlaybackPos;
+                // Reescribir theme.cfg preservando las lineas NO-settings
+                // (colores/layout, que gestiona el editor) y actualizando las
+                // settings. Evita los duplicados que generaba el append.
+                static const char* kCfg = "sdmc:/3ds/MonPlayer3ds/themes/default/theme.cfg";
+                std::vector<std::string> keep;
+                FILE* fr = fopen(kCfg, "r");
+                if (fr) {
+                    char line[256];
+                    while (fgets(line, sizeof(line), fr)) {
+                        if (strncmp(line, "settings.", 9) == 0) continue;
+                        size_t n = strlen(line);
+                        while (n>0 && (line[n-1]=='\n'||line[n-1]=='\r')) line[--n]='\0';
+                        keep.push_back(line);
                     }
+                    fclose(fr);
                 }
-                if (sf) fclose(sf);
+                FILE* fw = fopen(kCfg, "w");
+                if (fw) {
+                    for (auto& l : keep) fprintf(fw, "%s\n", l.c_str());
+                    fprintf(fw, "settings.show_filename = %d\n",       showFilename ? 1 : 0);
+                    fprintf(fw, "settings.resume_on_headphone = %d\n", resumeOnHeadphone ? 1 : 0);
+                    fprintf(fw, "settings.save_playback_pos = %d\n",   savePlaybackPos ? 1 : 0);
+                    fclose(fw);
+                }
             }
             if (res.cycleEq && audioOk) {
                 audio.cycleEqPreset();
@@ -1198,6 +1393,7 @@ int main() {
         }
 
         if (toast.timer > 0) toast.timer--;
+
 
         // ================================================================
         // DIBUJO
@@ -1216,7 +1412,7 @@ int main() {
             // Si la cancion no tiene caratula embebida, usar el default_cover.png.
             const LoadedImage& coverToShow =
                 currentCover.ok ? currentCover : defaultCoverImg;
-            uiTopDraw(textBuf, topStatus, topColors,
+            uiTopDraw(textBuf, topStatus, topColors, topLayout,
                       coverToShow,
                       haveMusic ? pl.current() : nullptr,
                       trackPos, trackLen,
@@ -1240,11 +1436,12 @@ int main() {
             int total  = haveMusic ? (int)pl.size() : 0;
             int rpt    = (pl.repeat() == Playlist::Repeat::Off) ? 0 :
                          (pl.repeat() == Playlist::Repeat::All) ? 1 : 2;
+            int sleepRemain = (sleepFrames > 0) ? (sleepFrames + 3599) / 3600 : 0;
 
             uiTabPlayerDraw(textBuf, tabPlayer, playerColors,
                             plName, posIdx, total,
                             playing, shuffle, rpt,
-                            trackPos, trackLen, liked);
+                            trackPos, trackLen, liked, sleepRemain);
         }
         else if (activeTab == TAB_PLAYLISTS) {
             std::string curSongPath = (haveMusic && pl.current()) ? pl.current()->path : "";
@@ -1254,7 +1451,7 @@ int main() {
                                songLikedCache, showFilename, clock);
         }
         else if (activeTab == TAB_SETTINGS) {
-            AppSettings curSettings{ showFilename, resumeOnHeadphone, audio.eqPreset() };
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos, audio.eqPreset() };
             uiTabSettingsDraw(textBuf, tabSettings, setColors,
                               curSettings, audio.eqPreset());
         }
@@ -1265,15 +1462,23 @@ int main() {
                    cBgBot.abgr(), cPanel, cSep,
                    cText.abgr(), cAccent.abgr());
 
+
         // Toast sobre la pantalla inferior
         drawToast(textBuf, toast);
 
         C3D_FrameEnd(0);
+
     }
 
     // -----------------------------------------------------------------------
     // Limpieza
     // -----------------------------------------------------------------------
+    // Guardar la sesion con la posicion ACTUAL al salir (para "guardar posicion").
+    if (haveMusic && playingPlIdx >= 0 && playingPlIdx < (int)catalog.size()) {
+        const PlaylistEntry* pe = catalog.at((size_t)playingPlIdx);
+        if (pe) saveSession(pe->isFavorites ? "__favorites__" : pe->folder);
+    }
+
     pl.saveMetaCache();
     viewPl.saveMetaCache();
 

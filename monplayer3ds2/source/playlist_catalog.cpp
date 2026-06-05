@@ -23,7 +23,10 @@ static bool isM3UFile(const std::string& f) {
     return ends(".m3u") || ends(".m3u8");
 }
 
-// Cuenta archivos de audio recursivamente (incluyendo subdirectorios)
+// Cuenta archivos de audio recursivamente (incluyendo subdirectorios).
+// Usa d_type de readdir en lugar de stat(): en la FAT de la SD del 3DS cada
+// stat() es lento (varios ms), y aqui solo necesitamos saber el TIPO de cada
+// entrada, no sus metadatos. Esto acelera mucho el arranque.
 int PlaylistCatalog::countAudio(const std::string& dir) {
     DIR* d = opendir(dir.c_str());
     if (!d) return 0;
@@ -31,11 +34,18 @@ int PlaylistCatalog::countAudio(const std::string& dir) {
     struct dirent* e;
     while ((e = readdir(d)) != nullptr) {
         if (e->d_name[0] == '.') continue;
-        std::string full = dir + "/" + e->d_name;
-        struct stat st;
-        if (stat(full.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) n += countAudio(full);
-        else if (isAudioFile(e->d_name)) ++n;
+        if (e->d_type == DT_DIR) {
+            n += countAudio(dir + "/" + e->d_name);
+        } else if (e->d_type == DT_REG) {
+            if (isAudioFile(e->d_name)) ++n;
+        } else {
+            // DT_UNKNOWN: algunos FS no rellenan d_type → fallback a stat
+            std::string full = dir + "/" + e->d_name;
+            struct stat st;
+            if (stat(full.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) n += countAudio(full);
+            else if (isAudioFile(e->d_name)) ++n;
+        }
     }
     closedir(d);
     return n;
@@ -93,19 +103,26 @@ bool PlaylistCatalog::scan() {
         if (name == "." || name == "..") continue;
 
         std::string full = base + "/" + name;
-        struct stat st;
-        if (stat(full.c_str(), &st) != 0) continue;
 
-        if (S_ISDIR(st.st_mode)) {
+        // Determinar tipo via d_type (evita stat); fallback a stat si DT_UNKNOWN.
+        bool isDir;
+        if (e->d_type == DT_DIR)      isDir = true;
+        else if (e->d_type == DT_REG) isDir = false;
+        else {
+            struct stat st;
+            if (stat(full.c_str(), &st) != 0) continue;
+            isDir = S_ISDIR(st.st_mode);
+        }
+
+        if (isDir) {
             // --- Playlist basada en carpeta ---
             PlaylistEntry pe;
             pe.folder = name;
             pe.trackCount = countAudio(full);
             if (pe.trackCount == 0) continue;
             std::string iconPath = full + "/icon.png";
-            struct stat ist;
-            if (stat(iconPath.c_str(), &ist) == 0)
-                pe.icon = loadPngImage(iconPath);
+            FILE* itest = fopen(iconPath.c_str(), "rb");
+            if (itest) { fclose(itest); pe.icon = loadPngImage(iconPath); }
             entries_.push_back(std::move(pe));
         } else if (isM3UFile(name)) {
             // --- Playlist .m3u ---

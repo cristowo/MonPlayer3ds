@@ -123,6 +123,9 @@ static LoadedImage decodeCommon(png_structp png, png_infop info) {
     if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY ||
         colorType == PNG_COLOR_TYPE_PALETTE)
         png_set_filler(png, 0xFF, PNG_FILLER_AFTER);  // alpha opaco
+    // Soporte de PNG entrelazado (Adam7): sin esto, las imagenes interlaced
+    // se decodifican incompletas/corruptas. Muchos editores guardan asi.
+    png_set_interlace_handling(png);
     png_read_update_info(png, info);
 
     std::vector<u32> pixels((size_t)w * h);

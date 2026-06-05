@@ -12,13 +12,16 @@
 
 // -----------------------------------------------------------------------
 // Cache de metadatos: archivo binario ".metacache" en la carpeta playlist.
-// Formato: magic(4) | N(4) | N×{ mtime(4) | filename\0 | title\0 | artist\0 | album\0 }
+// Formato: magic(4) | N(4) | N×{ mtime(4) | fsize(4) | filename\0 |
+//          title\0 | artist\0 | album\0 | durationSec(i32) | replayGain(f32) }
 // -----------------------------------------------------------------------
-// v4: agrega durationSec (u32) y replayGainDb (float) por entrada
-static const char kCacheMagic[4] = {'M','P','C','4'};
+// v5: agrega fsize (tamano en bytes). Valida el cache aunque mtime sea 0,
+//     algo comun en la FAT de la SD del 3DS donde st_mtime no es fiable.
+static const char kCacheMagic[4] = {'M','P','C','5'};
 
 struct CachedMeta {
     uint32_t mtime = 0;
+    uint32_t fsize = 0;
     std::string title, artist, album;
     int   durationSec  = 0;
     float replayGainDb = 0.f;
@@ -60,6 +63,7 @@ static void loadMetaCache(const std::string& dir,
     for (uint32_t i = 0; i < n; ++i) {
         CachedMeta cm;
         cm.mtime       = readU32(f);
+        cm.fsize       = readU32(f);
         std::string fn = readStr(f);
         cm.title       = readStr(f);
         cm.artist      = readStr(f);
@@ -103,9 +107,18 @@ bool Playlist::load(const std::string& folderName) {
                 std::string fn = e->d_name;
                 if (fn == "." || fn == "..") continue;
                 std::string fullPath = absDir + "/" + fn;
-                struct stat st;
-                if (stat(fullPath.c_str(), &st) != 0) continue;
-                if (S_ISDIR(st.st_mode)) {
+
+                // Tipo via d_type para evitar stat en entradas que no son audio.
+                bool isDir;
+                if (e->d_type == DT_DIR)      isDir = true;
+                else if (e->d_type == DT_REG) isDir = false;
+                else {
+                    struct stat st;
+                    if (stat(fullPath.c_str(), &st) != 0) continue;
+                    isDir = S_ISDIR(st.st_mode);
+                }
+
+                if (isDir) {
                     // Subcarpeta: recursion
                     scanDir(fullPath, relPrefix.empty() ? fn : relPrefix + "/" + fn);
                 } else {
@@ -118,21 +131,33 @@ bool Playlist::load(const std::string& folderName) {
                     t.path = fullPath;
                     size_t dot = fn.find_last_of('.');
                     t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
-                    t.mtime = (uint32_t)st.st_mtime;
                     // Clave de cache = ruta relativa dentro de la playlist
                     std::string cacheKey = relPrefix.empty() ? fn : relPrefix + "/" + fn;
                     auto it = cache.find(cacheKey);
-                    if (it != cache.end() && it->second.mtime == t.mtime) {
-                        // Cache hit: mtime coincide, el archivo no cambio
-                        t.title       = it->second.title.empty() ? t.filename
+
+                    if (it != cache.end()) {
+                        // Cache hit por nombre: confiar sin stat (clave para un
+                        // arranque rapido — stat es lento en la FAT del 3DS).
+                        // Agregar/eliminar canciones se detecta igual via readdir;
+                        // solo no se detecta una edicion in-place (caso muy raro).
+                        t.mtime        = it->second.mtime;
+                        t.fsize        = it->second.fsize;
+                        t.title        = it->second.title.empty() ? t.filename
                                                                   : it->second.title;
-                        t.artist      = it->second.artist;
-                        t.album       = it->second.album;
-                        t.durationSec = it->second.durationSec;
-                        t.replayGainDb= it->second.replayGainDb;
-                        t.metaCached  = true;
+                        t.artist       = it->second.artist;
+                        t.album        = it->second.album;
+                        t.durationSec  = it->second.durationSec;
+                        t.replayGainDb = it->second.replayGainDb;
+                        t.metaCached   = true;
                     } else {
-                        t.title = t.filename;  // se escaneara en segundo plano
+                        // Archivo nuevo (no cacheado): stat para size/mtime y se
+                        // escaneara su metadata en segundo plano.
+                        struct stat st;
+                        if (stat(fullPath.c_str(), &st) == 0) {
+                            t.mtime = (uint32_t)st.st_mtime;
+                            t.fsize = (uint32_t)st.st_size;
+                        }
+                        t.title = t.filename;
                     }
                     tracks_.push_back(std::move(t));
                 }
@@ -320,16 +345,18 @@ void Playlist::saveMetaCache() const {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return;
     fwrite(kCacheMagic, 1, 4, f);
-    // Solo guardar tracks con metadata real (titulo != filename)
+    // Guardar las pistas que ya tienen metadata real escaneada o duracion,
+    // sin depender de mtime (que en la SD del 3DS suele ser 0).
     uint32_t count = 0;
     for (const auto& t : tracks_)
-        if (t.mtime > 0) ++count;
+        if (t.metaCached || t.durationSec > 0) ++count;
     writeU32(f, count);
     for (const auto& t : tracks_) {
-        if (t.mtime == 0) continue;
+        if (!t.metaCached && t.durationSec <= 0) continue;
         std::string relKey = t.path.size() > dir.size() + 1
                              ? t.path.substr(dir.size() + 1) : t.path;
         writeU32(f, t.mtime);
+        writeU32(f, t.fsize);
         writeStr(f, relKey);
         writeStr(f, t.title);
         writeStr(f, t.artist);

@@ -830,6 +830,22 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
+    // Gestion de energia con la tapa cerrada
+    //  - speedupOn:    refleja osSetSpeedupEnable (804MHz + L2 en New 3DS).
+    //  - sleepAllowed: refleja aptSetSleepAllowed (sleep real de hardware).
+    // Solo se conmutan en la transicion para no llamar a las syscalls cada frame
+    // y para re-asegurar el estado tras volver de un sleep real.
+    // -----------------------------------------------------------------------
+    bool speedupOn    = true;    // arranque: osSetSpeedupEnable(true)
+    bool sleepAllowed = false;   // arranque: aptSetSleepAllowed(false)
+    auto setSpeedup = [&](bool on) {
+        if (on != speedupOn) { osSetSpeedupEnable(on); speedupOn = on; }
+    };
+    auto setSleepAllowed = [&](bool on) {
+        if (on != sleepAllowed) { aptSetSleepAllowed(on); sleepAllowed = on; }
+    };
+
+    // -----------------------------------------------------------------------
     // BUCLE PRINCIPAL
     // -----------------------------------------------------------------------
     while (aptMainLoop()) {
@@ -880,11 +896,33 @@ int main() {
                 audio.togglePause();
 
             // Caso 6: tapa cerrada + se conectan auriculares (estaba pausado)
-            // Solo reanudar si la opcion "resumeOnHeadphone" esta activa
+            // Solo reanudar si la opcion "resumeOnHeadphone" esta activa.
+            // NOTA: con la Opcion 1 (sleep real) esto solo se detecta mientras la
+            // consola siga despierta (o sea, mientras haya auriculares). Si dormimos
+            // por no tener auriculares, conectarlos no despierta hasta abrir la tapa.
             if (audioOk && hp && !topStatus.headphone && audio.isPaused() && resumeOnHeadphone)
                 audio.togglePause();
 
             topStatus.headphone = hp;
+
+            // --- Opcion 2: bajar el clock (268MHz) con la tapa cerrada ---
+            // El decodificado MP3 va sobrado a velocidad estandar; no tiene sentido
+            // gastar el modo 804MHz/L2 de New 3DS con las pantallas apagadas.
+            setSpeedup(false);
+
+            // --- Opcion 1: dormir de verdad si nada suena y sin auriculares ---
+            // Sin auriculares la musica esta pausada: no hay razon para mantener la
+            // consola encendida girando el bucle. Permitir el sleep real de hardware
+            // ahorra muchisima mas bateria (standby de dias vs. horas).
+            bool playingNow = audioOk && audio.hasTrack() && !audio.isPaused();
+            if (!playingNow && !hp) {
+                setSleepAllowed(true);            // la consola se suspende sola via APT
+                g_metaJob.audioPlaying.store(false);
+                svcSleepThread(100 * 1000000LL);  // cede mientras APT procesa el sleep
+                continue;
+            }
+            // Hay audio sonando (con auriculares): NO permitir sleep, cortaria la musica.
+            setSleepAllowed(false);
 
             // Avanzar pista si termino (en background)
             if (audioOk && audio.finished()) {
@@ -911,6 +949,12 @@ int main() {
             svcSleepThread(50 * 1000000LL);
             continue;
         }
+
+        // ---- Tapa abierta: restaurar clock alto y bloquear el sleep ----
+        // Tras volver de un sleep real (o en uso normal) recuperar el modo rapido
+        // para fluidez de UI y evitar que la consola se duerma reproduciendo.
+        setSpeedup(true);
+        setSleepAllowed(false);
 
         // ---- Tapa abierta: sondeo de auriculares cada 30 frames ----
         if (++hpTimer >= 30) {
@@ -1212,10 +1256,6 @@ int main() {
                 else
                     toast.set("Temporizador apagado", false);
             }
-            if (res.exitApp) {
-                activeTab = TAB_PLAYLISTS;
-                tabPlaylists.subView = 1;
-            }
         }
 
         else if (activeTab == TAB_PLAYLISTS) {
@@ -1297,20 +1337,14 @@ int main() {
                     }
                 }
             }
-            if (res.deletePlaylist && res.deletePlIdx >= 0) {
-                const PlaylistEntry* pe = catalog.at((size_t)res.deletePlIdx);
-                if (pe && !pe->isFavorites && !pe->isM3U && pe->trackCount == 0) {
-                    std::string dir = "sdmc:/3ds/MonPlayer3ds/playlists/" + pe->folder;
-                    if (rmdir(dir.c_str()) == 0) {
-                        if (activePlIdx  == res.deletePlIdx) { activePlIdx  = -1; haveView = false; }
-                        if (playingPlIdx == res.deletePlIdx) { playingPlIdx = -1; haveMusic = false; }
-                        catalog.scan(); catalog.setFavoritesCount(favDB.count());
-                        toast.set("Playlist eliminado", false);
-                    } else {
-                        toast.set("No se pudo eliminar", true);
-                    }
-                } else if (pe && pe->trackCount > 0) {
-                    toast.set("Elimina las canciones primero", true);
+            if (res.toggleLikeSong && res.likeSongIdx >= 0) {
+                const Track* t = viewPl.trackAtOrder((size_t)res.likeSongIdx);
+                if (t) {
+                    std::string key = FavoritesDB::pathToKey(t->path);
+                    bool nowLiked = favDB.toggle(key);
+                    catalog.setFavoritesCount(favDB.count());
+                    songLikedCacheDirty = true;
+                    toast.set(nowLiked ? "Agregado a Favoritos" : "Quitado de Favoritos", false);
                 }
             }
             if (res.openSearch) {

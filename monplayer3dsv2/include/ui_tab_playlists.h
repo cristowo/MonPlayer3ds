@@ -80,11 +80,11 @@ struct TabPlaylistsResult {
     int      songOrderIdx     = -1;    // indice de orden en viewPl
     bool     jumpToCurrent    = false; // centrar en la cancion actual
     bool     openSearch       = false; // abrir teclado de sistema
+    bool     toggleLikeSong   = false; // Y en lista → favorito de la cancion
+    int      likeSongIdx      = -1;    // indice de orden en viewPl
     // Gestion de playlists
     bool     renamePlaylist   = false; // X en catalogo → teclado → rename
     int      renamePlIdx      = -1;
-    bool     deletePlaylist   = false; // Y en catalogo → rmdir
-    int      deletePlIdx      = -1;
 };
 
 // Procesa input. viewPlSize se usa para clamping de scroll.

@@ -114,6 +114,10 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         if ((kDown & KEY_A) && st.songCursor >= 0 && st.songCursor < viewPlSize) {
             r.playSong = true; r.songOrderIdx = st.songCursor;
         }
+        // Y = marcar/desmarcar como favorito la cancion seleccionada
+        if ((kDown & KEY_Y) && st.songCursor >= 0 && st.songCursor < viewPlSize) {
+            r.toggleLikeSong = true; r.likeSongIdx = st.songCursor;
+        }
         if (kDown & KEY_B) st.subView = 1;
     }
 
@@ -137,10 +141,6 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState& st,
         // X = renombrar playlist seleccionado (si no es favoritos)
         if ((kDown & KEY_X) && st.catCursor >= 0 && st.catCursor < catSize) {
             r.renamePlaylist = true; r.renamePlIdx = st.catCursor;
-        }
-        // Y = eliminar playlist seleccionado (solo si esta vacio)
-        if ((kDown & KEY_Y) && st.catCursor >= 0 && st.catCursor < catSize) {
-            r.deletePlaylist = true; r.deletePlIdx = st.catCursor;
         }
     }
 
@@ -462,11 +462,11 @@ void uiTabPlaylistsDraw(C2D_TextBuf              buf,
             }
         }
 
-        // Hint de teclas (X=Renombrar, Y=Eliminar) en el borde inferior
+        // Hint de teclas (X=Renombrar) en el borde inferior
         {
             float hy = LIST_Y0 + LIST_H - 13.f;
             if (hy > LIST_Y0) {
-                uiDrawTextEllipsis(buf, "X=Renombrar   Y=Eliminar (vacio)",
+                uiDrawTextEllipsis(buf, "X=Renombrar",
                                    8.f, hy, 300.f, 0.32f, col.dim & 0x88FFFFFFu, 0.5f);
             }
         }

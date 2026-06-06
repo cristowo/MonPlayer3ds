@@ -22,13 +22,12 @@ static const float BTN_ROW1_Y = TAB_Y0 + 26.f;   // y=50
 static const float BTN_ROW2_Y = BTN_ROW1_Y + BTN_H + 10.f;  // y=100
 static const float BTN_X[3]   = { BTN_MARG, BTN_MARG+BTN_W+BTN_GAP, BTN_MARG+2*(BTN_W+BTN_GAP) };
 
-// 3 botones inferiores (Salir / Zzz Sleep / Favorito)
-// Ancho = 100px, gap = 4px, margenes 4px
-static const float BOT_H      = 26.f;
-static const float BOT_Y      = 240.f - BOT_H - 4.f;   // y=210
-static const float BOT_W      = 100.f;
-static const float BOT_X[3]   = { 4.f, 108.f, 212.f };
-// 0=Salir  1=Sleep  2=Favorito
+// 2 botones inferiores: Temporizador (izquierda) / Favorito (derecha)
+static const float BOT_H       = 26.f;
+static const float BOT_Y       = 240.f - BOT_H - 4.f;   // y=210
+static const float BOT_W       = 100.f;
+static const float BOT_TIMER_X = 4.f;                   // izquierda
+static const float BOT_FAV_X   = 320.f - BOT_W - 4.f;   // derecha (x=216)
 
 // Seek bar — centrada verticalmente entre controles y botones inferiores
 static const float SEEK_ZONE_H = 22.f;
@@ -54,9 +53,9 @@ static bool hitBtn6(int px, int py, int row, int col) {
            py >= (int)by && py < (int)(by + BTN_H);
 }
 
-static bool hitBot(int px, int py, int idx) {   // idx: 0=Salir 1=Sleep 2=Fav
-    return px >= (int)BOT_X[idx] && px < (int)(BOT_X[idx] + BOT_W) &&
-           py >= (int)BOT_Y      && py < (int)(BOT_Y + BOT_H);
+static bool hitBot(int px, int py, float bx) {   // bx = x del boton inferior
+    return px >= (int)bx && px < (int)(bx + BOT_W) &&
+           py >= (int)BOT_Y && py < (int)(BOT_Y + BOT_H);
 }
 
 // -----------------------------------------------------------------------
@@ -106,11 +105,6 @@ static void icoMoon(float cx, float cy, float s, u32 c, u32 bg) {
     C2D_DrawCircleSolid(cx, cy, ICO_Z, s, c);
     C2D_DrawCircleSolid(cx+s*0.45f, cy-s*0.35f, ICO_Z+0.01f, s*0.85f, bg);
 }
-static void icoExit(float cx, float cy, float s, u32 c) {
-    // Flecha apuntando a la izquierda.
-    C2D_DrawTriangle(cx-s*0.15f, cy-s, c, cx-s*0.15f, cy+s, c, cx-s, cy, c, ICO_Z);
-    C2D_DrawRectSolid(cx-s*0.15f, cy-1.f, ICO_Z, s*1.05f, 2.f, c);
-}
 static void icoHeart(float cx, float cy, float s, u32 c) {
     // Dos lobulos circulares arriba + triangulo que baja a la punta.
     float r    = s * 0.55f;          // radio de cada lobulo
@@ -132,10 +126,10 @@ static void drawBtnBg(float x, float y, bool active, bool pressed,
 }
 
 // Fondo de un boton inferior + color de contenido devuelto por referencia.
-static u32 drawBotBg(int idx, bool active, bool pressed, const PlayerColors& col) {
+static u32 drawBotBg(float bx, bool active, bool pressed, const PlayerColors& col) {
     u32 fill   = (pressed || active) ? col.btnOnFill   : col.btnFill;
     u32 border = (pressed || active) ? col.btnOnBorder : col.btnBorder;
-    uiDrawRoundRectBorder(BOT_X[idx], BOT_Y, 0.4f, BOT_W, BOT_H, 5.f, fill, border, 1.f);
+    uiDrawRoundRectBorder(bx, BOT_Y, 0.4f, BOT_W, BOT_H, 5.f, fill, border, 1.f);
     return (active || pressed) ? col.accent : col.text;
 }
 
@@ -150,6 +144,10 @@ TabPlayerResult uiTabPlayerUpdate(TabPlayerState& st,
                                   bool            tActive) {
     TabPlayerResult r{};
     int tx = (int)touch.px, ty = (int)touch.py;
+
+    // --- Botones fisicos: A = play/pausa, Y = favorito ---
+    if (kDown & KEY_A) r.togglePause = true;
+    if (kDown & KEY_Y) r.toggleLike  = true;
 
     // --- Toque inicial ---
     if (tJustPressed) {
@@ -175,10 +173,9 @@ TabPlayerResult uiTabPlayerUpdate(TabPlayerState& st,
                 if (col == 2) r.cycleRepeat   = true;
             }
         }
-        // 3 botones inferiores: Salir / Sleep / Favorito
-        if (hitBot(tx, ty, 0)) r.exitApp = true;
-        if (hitBot(tx, ty, 1)) r.cycleSleepTimer = true;  // main cicla el timer
-        if (hitBot(tx, ty, 2)) r.toggleLike = true;
+        // 2 botones inferiores: Temporizador (izq) / Favorito (der)
+        if (hitBot(tx, ty, BOT_TIMER_X)) r.cycleSleepTimer = true;  // main cicla el timer
+        if (hitBot(tx, ty, BOT_FAV_X))   r.toggleLike = true;
     }
 
     // --- Drag seek bar: solo con toque real ---
@@ -296,29 +293,14 @@ void uiTabPlayerDraw(C2D_TextBuf          buf,
                             st.dragging ? 7.f : 5.f, col.accent);
     }
 
-    // -- 3 botones inferiores: icono procedural + texto de la fuente --
-    // Helper: dibuja [icono] [texto] centrados como grupo dentro del boton idx.
+    // -- 2 botones inferiores: Temporizador (izq) + Favorito (der) --
     auto botCY = BOT_Y + BOT_H * 0.5f;
 
-    // 0: Salir  (flecha + "Salir")
-    {
-        u32 cc = drawBotBg(0, false, false, col);
-        const char* lbl = "Salir";
-        C2D_Text t; C2D_TextBufClear(buf);
-        C2D_TextParse(&t, buf, lbl); C2D_TextOptimize(&t);
-        float tw, th; C2D_TextGetDimensions(&t, 0.40f, 0.40f, &tw, &th);
-        float grp = 14.f + tw;                       // icono(~14) + texto
-        float gx  = BOT_X[0] + (BOT_W - grp) * 0.5f;
-        icoExit(gx + 6.f, botCY, 6.f, cc);
-        C2D_DrawText(&t, C2D_WithColor, uiSnapCoord(gx + 14.f),
-                     uiSnapCoord(botCY - th*0.5f), 0.5f, 0.40f, 0.40f, cc);
-    }
-
-    // 1: Sleep timer  (luna + tiempo restante)
+    // Temporizador (luna + tiempo restante)
     {
         bool on = (sleepRemainMin > 0);
         u32 fill = on ? col.btnOnFill : col.btnFill;
-        u32 cc   = drawBotBg(1, on, false, col);
+        u32 cc   = drawBotBg(BOT_TIMER_X, on, false, col);
         if (on) {
             char mins[16];
             int remaining = sleepRemainMin;
@@ -328,22 +310,22 @@ void uiTabPlayerDraw(C2D_TextBuf          buf,
             C2D_TextParse(&t, buf, mins); C2D_TextOptimize(&t);
             float tw, th; C2D_TextGetDimensions(&t, 0.40f, 0.40f, &tw, &th);
             float grp = 16.f + tw;
-            float gx  = BOT_X[1] + (BOT_W - grp) * 0.5f;
+            float gx  = BOT_TIMER_X + (BOT_W - grp) * 0.5f;
             icoMoon(gx + 6.f, botCY, 6.f, cc, fill);
             C2D_DrawText(&t, C2D_WithColor, uiSnapCoord(gx + 16.f),
                          uiSnapCoord(botCY - th*0.5f), 0.5f, 0.40f, 0.40f, cc);
         } else {
             // Solo la luna centrada (timer apagado)
-            icoMoon(BOT_X[1] + BOT_W*0.5f, botCY, 6.f, cc, fill);
+            icoMoon(BOT_TIMER_X + BOT_W*0.5f, botCY, 6.f, cc, fill);
         }
     }
 
-    // 2: Favorito (corazon centrado)
+    // Favorito (corazon centrado)
     {
         u32 fill   = liked ? col.btnOnFill   : col.btnFill;
         u32 border = liked ? col.btnOnBorder : col.btnBorder;
-        uiDrawRoundRectBorder(BOT_X[2], BOT_Y, 0.4f, BOT_W, BOT_H, 5.f, fill, border, 1.f);
+        uiDrawRoundRectBorder(BOT_FAV_X, BOT_Y, 0.4f, BOT_W, BOT_H, 5.f, fill, border, 1.f);
         u32 hcol = liked ? C2D_Color32(0xFF, 0x60, 0x80, 0xFF) : (col.dim & 0xCCFFFFFF);
-        icoHeart(BOT_X[2] + BOT_W*0.5f, botCY, 6.f, hcol);
+        icoHeart(BOT_FAV_X + BOT_W*0.5f, botCY, 6.f, hcol);
     }
 }

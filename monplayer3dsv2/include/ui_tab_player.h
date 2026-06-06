@@ -10,7 +10,8 @@
 //   - Mini-header: nombre de playlist + posicion X/Y.
 //   - 6 botones en 2 filas: [SHF][PREV][PLAY] / [STOP][NEXT][RPT]
 //   - Seek bar interactiva (drag tactil).
-//   - 4 botones inferiores: [← Salir] [⋮ Opciones] [Zzz Timer] [♥]
+//   - 2 botones inferiores: [Zzz Timer] (izq) / [♥ Favorito] (der)
+//   - Botones fisicos: A = play/pausa, Y = favorito.
 // -----------------------------------------------------------------------
 
 struct TabPlayerState {
@@ -44,7 +45,6 @@ struct TabPlayerResult {
     bool cycleRepeat     = false;
     bool toggleLike      = false;
     bool cycleSleepTimer = false;   // usuario toco el boton del timer (main cicla)
-    bool exitApp         = false;
     bool seekDone        = false;
     float seekFrac       = 0.f;
 };

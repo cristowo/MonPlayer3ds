@@ -15,6 +15,26 @@ El proyecto tiene dos interfaces que comparten el mismo motor de audio y los mis
 
 Ambas viven en su propia carpeta dentro del repo y comparten el mismo motor de audio y los mismos sistemas de datos.
 
+### Comparativa rápida
+
+| Aspecto | v1 — Clásica | v2 — Pestañas |
+|---------|--------------|---------------|
+| Pantalla inferior | Columnas: playlists + canciones + controles a la vez | 3 pestañas: Actual / Playlists / Ajustes |
+| Navegación principal | Combos `Y + dirección` + foco con D-pad | Pestañas (`D-pad ←/→` o táctil) + botones explícitos |
+| Play / Pausa | `A` (contextual) | `A` (pestaña Actual) o botón táctil |
+| Favorito | `Y + ↑` | `Y` o botón ♥ |
+| Shuffle / Repeat | `Y + ←` / `Y + →` | Botones táctiles `SHF` / `RPT` |
+| Ecualizador | Ciclar con `Y + A` | Selector visual en Ajustes |
+| Selector de playlists | Pantalla aparte (grid en pantalla superior) | Sub-vista "catálogo" dentro de la pestaña Playlists |
+| Renombrar playlist | — | `X` en el catálogo |
+| Copiar / mover / eliminar canción | Menú `X` (modal) | — (no incluido en v2) |
+| Temporizador de apagado | — | Botón en la pestaña Actual |
+| Guardar posición dentro de la canción | — | Opción en Ajustes |
+| Reanudar al conectar auriculares | — | Opción en Ajustes |
+| Ahorro de batería (tapa cerrada) | Pausa/reproduce según auriculares | + sleep real y clock reducido |
+| Buscador de canciones | ✅ (lupa) | ✅ (lupa) |
+| Editor de tema | ✅ (`SELECT`) | ✅ (`SELECT` o pestaña Ajustes) |
+
 Las secciones **"Común a ambas versiones"** aplican a las dos. Después hay una sección por versión con sus pantallas y controles propios.
 
 ---
@@ -70,7 +90,10 @@ Coloca un archivo PNG llamado `cover.png` (u otro nombre de imagen) dentro de la
 
 ## Ecualizador
 
-Seis presets de ecualización aplicados en tiempo real, sin cortes. En v1 se ciclan con `Y + A`; en v2 hay un selector visual en la pestaña Ajustes.
+Seis presets de ecualización aplicados en tiempo real, sin cortes. El motor es idéntico en ambas versiones; lo único que cambia es cómo se accede:
+
+- **v1**: ciclar con `Y + A` durante la reproducción.
+- **v2**: selector visual en la pestaña Ajustes.
 
 | Preset | Descripción | Bandas (60 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz) |
 |--------|-------------|-----------------------------------------------|
@@ -85,31 +108,40 @@ El preset activo se muestra en la barra de estado superior (si no es Plano).
 
 ## Características técnicas
 
-- **Gapless playback**: la siguiente pista se pre-carga cuando quedan ~3 segundos para que no haya silencio entre canciones.
-- **ReplayGain**: si la canción tiene etiqueta ReplayGain, la ganancia se aplica automáticamente para normalizar el volumen entre pistas.
-- **Carga asíncrona**: carátula, metadatos (título/artista/álbum) y duraciones se leen en hilos de fondo sin interrumpir la reproducción.
-- **Caché de metadatos** (`.metacache`): por cada carpeta se guarda mtime + título + artista + álbum + duración + ReplayGain de cada track. Si todos los tracks están en caché, los hilos de fondo no vuelven a acceder a la SD. Se invalida automáticamente si un archivo cambia (mtime distinto) o desaparece.
-- **Sesión persistente** (`session.txt`): al salir se guarda el playlist activo, la posición en la lista y el orden de shuffle. (v2 puede además restaurar la posición dentro de la canción si se activa en Ajustes.)
-- **Historial** (`history.txt`): cada canción que empieza a sonar se registra con título, artista y ruta. Se conservan las últimas 50 entradas.
+El motor de reproducción y los sistemas de datos son los mismos en ambas versiones. La tabla marca dónde está disponible cada función:
+
+| Característica | v1 | v2 | Detalle |
+|---------------|----|----|---------|
+| Gapless playback | ✅ | ✅ | La siguiente pista se pre-carga ~3 s antes para que no haya silencio entre canciones. |
+| ReplayGain | ✅ | ✅ | Si la canción tiene etiqueta ReplayGain, la ganancia se aplica para normalizar el volumen entre pistas. |
+| Carga asíncrona | ✅ | ✅ | Carátula, metadatos (título/artista/álbum) y duraciones se leen en hilos de fondo sin cortar el audio. |
+| Caché de metadatos (`.metacache`) | ✅ | ✅ | Por carpeta: mtime + título + artista + álbum + duración + ReplayGain por track. Si todo está en caché, no se vuelve a tocar la SD. Se invalida si un archivo cambia o desaparece. |
+| Sesión persistente (`session.txt`) | ✅ | ✅ | Al salir guarda playlist activo, posición en la lista y orden de shuffle. |
+| Restaurar posición dentro de la canción | — | ✅ | Solo v2, como opción en Ajustes (`save_playback_pos`): reanuda el segundo exacto de la última canción. |
+| Historial (`history.txt`) | ✅ | ✅ | Cada canción que empieza a sonar se registra (título, artista, ruta). Últimas 50 entradas. |
+| Sleep real + clock reducido (tapa cerrada) | — | ✅ | Solo v2 — ver [Comportamiento con tapa y auriculares](#comportamiento-con-tapa-y-auriculares). |
 
 ## Comportamiento con tapa y auriculares
 
-| Situación | Acción |
-|-----------|--------|
-| Tapa cerrada + sin auriculares | Pausa automática |
-| Tapa cerrada + auriculares conectados | Continúa reproduciendo (modo background) |
-| Auriculares se desconectan (tapa abierta o cerrada) | Pausa automática |
-| Auriculares conectados | Aparece el icono de auriculares en la barra de estado |
+La lógica base es la misma; v2 añade ahorro de batería y reanudación configurable.
 
-**Solo en v2** (configurable / mejorado):
+| Situación | v1 | v2 |
+|-----------|----|----|
+| Tapa cerrada + sin auriculares | Pausa | Pausa **+ sleep real de hardware** (gran ahorro de batería) |
+| Tapa cerrada + con auriculares | Sigue sonando (modo background) | Sigue sonando, **con el clock reducido** (268 MHz; MP3 va sobrado) |
+| Auriculares se desconectan (tapa abierta o cerrada) | Pausa | Pausa |
+| Se conectan auriculares | Sin acción automática | Reanuda si `resume_on_headphone` está activado en Ajustes |
+| Auriculares conectados | Icono en la barra de estado | Icono en la barra de estado |
 
-- **Reanudar al conectar auriculares**: si está activado en Ajustes, al conectar auriculares se reanuda la reproducción (tapa abierta o cerrada).
-- **Sleep real con la tapa cerrada**: si nada suena y no hay auriculares, la consola entra en suspensión de hardware real (gran ahorro de batería) en vez de seguir el bucle. Con auriculares sonando no se suspende, para no cortar la música.
-- **Clock reducido con la tapa cerrada**: en New 3DS se baja a velocidad estándar (el decodificado MP3 va sobrado) en lugar de mantener el modo 804 MHz/L2.
+**Detalle del ahorro en v2** (no existe en v1):
+
+- **Sleep real con la tapa cerrada**: si nada suena y no hay auriculares, la consola entra en suspensión de hardware real en vez de seguir girando el bucle. Con auriculares sonando no se suspende, para no cortar la música.
+- **Clock reducido con la tapa cerrada**: en New 3DS se baja a velocidad estándar en lugar de mantener el modo 804 MHz/L2.
+- **Compromiso**: mientras la consola duerme de verdad (sin auriculares), conectar auriculares no la despierta hasta abrir la tapa.
 
 ## Editor de tema
 
-Accesible con `SELECT`. Permite personalizar los colores de la interfaz:
+Mismo editor en ambas versiones. **Acceso:** v1 → `SELECT` desde el selector de playlists; v2 → `SELECT` en cualquier pestaña, o desde la pestaña Ajustes. Permite personalizar los colores de la interfaz:
 
 | Clave | Descripción |
 |-------|-------------|

@@ -42,7 +42,7 @@ static const Item kItems[] = {
     { ItemKind::Toggle,   "Guardar posicion",     "Reanuda la cancion donde se dejo al salir" },
     { ItemKind::Section,  "Energia",              nullptr },
     { ItemKind::Cycle,    "Apagar pantalla",      "Tiempo de inactividad antes de ahorrar" },
-    { ItemKind::Cycle,    "Modo de ahorro",       "Atenuar el brillo o apagar la retroiluminacion" },
+    { ItemKind::Cycle,    "Modo de ahorro",       "Atenuar, apagar todo o solo la pantalla inferior" },
     { ItemKind::Toggle,   "Apagar WiFi",          "Desactiva la radio WiFi al iniciar la app" },
     { ItemKind::Toggle,   "Modo rapido New 3DS",  "804 MHz: mas fluido pero mas consumo" },
     { ItemKind::Cycle,    "FPS de la interfaz",   "Mas fps = mas fluido pero mas consumo" },
@@ -126,6 +126,16 @@ static const char* pixelCovLabel(int px) {
     case 30: return "Retro (30)";
     }
     return "No";
+}
+
+// Modos de "Modo de ahorro" al agotar el timeout de pantalla.
+static const char* scrModeLabel(int m) {
+    switch (m) {
+    case 0: return "Atenuar";
+    case 1: return "Apagar";
+    case 2: return "Solo inferior";
+    }
+    return "Apagar";
 }
 
 static const char* timeoutLabel(int sec) {
@@ -237,7 +247,7 @@ TabSettingsResult uiTabSettingsUpdate(TabSettingsState&   st,
                     r.newSettings.screenTimeoutSec = kScrTimeouts[(idx + 1) % kNScrTimeouts];
                     r.settingsChanged = true;
                 } else if (i == ITEM_IDX_SCRMODE) {
-                    r.newSettings.screenOffMode = !cur.screenOffMode;
+                    r.newSettings.screenOffMode = (cur.screenOffMode + 1) % 3;
                     r.settingsChanged = true;
                 } else if (i == ITEM_IDX_WIFI) {
                     r.newSettings.wifiOff = !cur.wifiOff;
@@ -336,7 +346,7 @@ void uiTabSettingsDraw(C2D_TextBuf             buf,
                             ? fpsLabel(settings.renderFps)
                           : (i == ITEM_IDX_PIXELCOV)
                             ? pixelCovLabel(settings.pixelCover)
-                            : (settings.screenOffMode ? "Apagar" : "Atenuar");
+                            : scrModeLabel(settings.screenOffMode);
             uiDrawTextEllipsis(buf, v, 155.f, screenY + 5.f,
                                120.f, 0.42f, col.accent, 0.4f);
             // Triangulo "clickable" procedural (la fuente no tiene flechas)

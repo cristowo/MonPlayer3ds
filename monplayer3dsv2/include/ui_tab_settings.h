@@ -29,7 +29,8 @@ struct AppSettings {
     int  eqPreset           = 0;      // 0-5 (igual que AudioEngine::eqPreset)
     // Energia
     int  screenTimeoutSec   = 60;     // settings.screen_timeout (0 = nunca)
-    bool screenOffMode      = true;   // settings.screen_off_mode (1=apagar, 0=atenuar)
+    int  screenOffMode      = 1;      // settings.screen_off_mode:
+                                      //   0=atenuar, 1=apagar ambas, 2=apagar solo inferior
     bool wifiOff            = true;   // settings.wifi_off (apagar WiFi al iniciar)
     bool speedupEnabled     = true;   // settings.speedup (New 3DS 804MHz)
     int  renderFps          = 15;     // settings.fps (15/20/30/60)

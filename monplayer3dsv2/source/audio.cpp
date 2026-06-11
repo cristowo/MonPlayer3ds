@@ -826,7 +826,10 @@ void AudioEngine::run() {
         }
 
         if (!hasTrack_.load() || paused_.load()) {
-            svcSleepThread(10 * 1000000LL);
+            // Pausado o sin pista: solo hay que estar atento a ordenes del
+            // hilo principal (play/stop/seek, recogidas arriba). 50ms de
+            // latencia es imperceptible y reduce 5x los despertares de CPU.
+            svcSleepThread(50 * 1000000LL);
             continue;
         }
 
@@ -919,6 +922,10 @@ void AudioEngine::run() {
             }
         }
 
-        svcSleepThread((didWork ? 2 : 8) * 1000000LL);
+        // Con los 3 buffers llenos hay ~560ms de audio encolado (3 x ~186ms
+        // a 44.1kHz), asi que dormir 40ms entre comprobaciones no arriesga
+        // ningun corte y reduce ~5x los despertares respecto a los 8ms de
+        // antes. Mientras se esta rellenando (didWork) se mantiene el ritmo.
+        svcSleepThread((didWork ? 2 : 40) * 1000000LL);
     }
 }

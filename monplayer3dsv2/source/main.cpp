@@ -264,7 +264,7 @@ int main() {
     bool savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
     // Energia
     int  screenTimeoutSec  = (int)theme.getFloat("settings.screen_timeout", 60.f);  // 0 = nunca
-    bool screenOffMode     = (theme.getFloat("settings.screen_off_mode",    1.f) > 0.5f); // 1=apagar 0=atenuar
+    int  screenOffMode     = (int)theme.getFloat("settings.screen_off_mode",1.f);   // 0=atenuar 1=apagar 2=solo inferior
     bool wifiOff           = (theme.getFloat("settings.wifi_off",           1.f) > 0.5f);
     bool speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
     int  renderFps         = (int)theme.getFloat("settings.fps",            15.f);  // 15/20/30/60
@@ -276,7 +276,7 @@ int main() {
         resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
         savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
         screenTimeoutSec  = (int)theme.getFloat("settings.screen_timeout", 60.f);
-        screenOffMode     = (theme.getFloat("settings.screen_off_mode",    1.f) > 0.5f);
+        screenOffMode     = (int)theme.getFloat("settings.screen_off_mode",1.f);
         wifiOff           = (theme.getFloat("settings.wifi_off",           1.f) > 0.5f);
         speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
         renderFps         = (int)theme.getFloat("settings.fps",            15.f);
@@ -433,7 +433,10 @@ int main() {
                 g_coverJob.resultReady.store(true);
                 LightLock_Unlock(&g_coverJob.lock);
             }
-            svcSleepThread(20 * 1000000LL);
+            // Sin peticion pendiente la mayor parte del tiempo: 100ms de
+            // sondeo bastan (la caratula tarda eso de mas en empezar a
+            // decodificarse, imperceptible) y la CPU despierta 5x menos.
+            svcSleepThread(100 * 1000000LL);
         }
     };
     Thread coverThread = threadCreate(coverThreadFn, nullptr, 32*1024, mainPrio+1, -1, false);
@@ -461,7 +464,9 @@ int main() {
                 LightLock_Unlock(&g_durJob.lock);
                 svcSleepThread(g_metaJob.audioPlaying.load() ? 35*1000000LL : 4*1000000LL);
             } else {
-                svcSleepThread(25 * 1000000LL);
+                // Cola vacia: sondeo lento (los scans nuevos tardan <=100ms
+                // en arrancar, irrelevante para un escaneo de fondo).
+                svcSleepThread(100 * 1000000LL);
             }
         }
     };
@@ -499,7 +504,8 @@ int main() {
                 LightLock_Unlock(&g_metaJob.lock);
                 svcSleepThread(g_metaJob.audioPlaying.load() ? 30*1000000LL : 5*1000000LL);
             } else {
-                svcSleepThread(25 * 1000000LL);
+                // Cola vacia: sondeo lento, igual que el hilo de duraciones.
+                svcSleepThread(100 * 1000000LL);
             }
         }
     };
@@ -895,12 +901,17 @@ int main() {
     // retroiluminacion (settings.screen_off_mode). Cualquier boton o toque
     // despierta. La retroiluminacion es el mayor consumo de la consola.
     // -----------------------------------------------------------------------
-    enum class ScrPower { On, Dim, Off };
+    enum class ScrPower { On, Dim, Off, BotOff };
     ScrPower scrPower        = ScrPower::On;
     int      idleFrames      = 0;
     u32      savedBrightness = 0;      // brillo del usuario antes de atenuar
     bool     prevLidClosed   = false;  // para despertar al abrir la tapa
     bool     wakeRelease     = false;  // esperar a soltar el input que desperto
+
+    // Render a settings.fps: la logica/input sigue a 60Hz, pero solo se
+    // dibuja 1 de cada N vueltas (la GPU y el compositor descansan el resto).
+    // Declarado aqui para que screenWake pueda forzar un redibujado inmediato.
+    int renderPhase = 0;
 
     // OJO con la API de GSPLCD: PowerOn/OffBacklight reciben un BITMASK de
     // pantallas (GSPLCD_SCREEN_BOTH vale), pero las llamadas de brillo
@@ -911,6 +922,8 @@ int main() {
     auto screenWake = [&]() {
         if (scrPower == ScrPower::Off) {
             GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+        } else if (scrPower == ScrPower::BotOff) {
+            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
         } else if (scrPower == ScrPower::Dim) {
             if (savedBrightness >= 0x10) {
                 // Restauracion exacta (raw 0x10..0xAC leido al atenuar).
@@ -924,14 +937,21 @@ int main() {
             }
         }
         scrPower = ScrPower::On;
+        renderPhase = -1;   // redibujar ya en la siguiente vuelta del bucle
     };
 
     auto screenIdle = [&]() {
-        if (screenOffMode) {
+        if (screenOffMode == 1) {
+            // Apagar ambas pantallas (maximo ahorro).
             GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
             scrPower = ScrPower::Off;
+        } else if (screenOffMode == 2) {
+            // Apagar solo la inferior: la caratula sigue visible arriba.
+            GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
+            scrPower = ScrPower::BotOff;
         } else if (scrPower == ScrPower::On) {
-            // Guardar el brillo actual si la consola lo permite (New 3DS).
+            // Atenuar. Guardar el brillo actual si la consola lo permite
+            // (New 3DS; en Old 3DS GetBrightness esta stubbed y queda 0).
             u32 b = 0;
             savedBrightness =
                 (R_SUCCEEDED(GSPLCD_GetBrightness(1, &b)) && b >= 0x10 && b <= 0xAC)
@@ -947,10 +967,6 @@ int main() {
     // mas por vuelta, asi que descuentan el equivalente en frames.
     int framesPerIter = 1;
 
-    // Render a settings.fps: la logica/input sigue a 60Hz, pero solo se
-    // dibuja 1 de cada N vueltas (la GPU y el compositor descansan el resto).
-    int renderPhase = 0;
-
     // -----------------------------------------------------------------------
     // BUCLE PRINCIPAL
     // -----------------------------------------------------------------------
@@ -959,9 +975,11 @@ int main() {
         u32 kDown = hidKeysDown();
         u32 kHeld = hidKeysHeld();
 
-        // Con la pantalla apagada por inactividad, START solo despierta (el
-        // wake consume el input mas abajo); no debe cerrar la app a ciegas.
-        if ((kDown & KEY_START) && !inThemeEditor && scrPower != ScrPower::Off) break;
+        // Con pantalla apagada (total o solo inferior) por inactividad, START
+        // solo despierta (el wake consume el input mas abajo); no debe cerrar
+        // la app a ciegas.
+        if ((kDown & KEY_START) && !inThemeEditor &&
+            (scrPower == ScrPower::On || scrPower == ScrPower::Dim)) break;
 
         // ---- Sleep timer: cuenta atras cada frame (cualquier pestaña / tapa) ----
         // Al llegar a 0 pausa el audio. Se ejecuta antes del manejo de tapa para
@@ -1132,6 +1150,20 @@ int main() {
             framesPerIter = 6;                    // 100ms ≈ 6 frames
             svcSleepThread(100 * 1000000LL);
             continue;
+        }
+
+        // ---- Pantalla inferior apagada (modo "Solo inferior") ----
+        // La superior sigue encendida y renderizando (caratula/progreso).
+        // Cualquier boton o toque (salvo L/R) reenciende la inferior y se
+        // consume, porque la UI tactil esta invisible.
+        if (scrPower == ScrPower::BotOff) {
+            u32 wakeKeys = (kDown | kHeld) & ~(u32)(KEY_L | KEY_R);
+            if (wakeKeys) {
+                screenWake();
+                idleFrames  = 0;
+                wakeRelease = true;   // ignorar input hasta que se suelte
+                continue;
+            }
         }
 
         // ---- Tras despertar: esperar a que se suelte el boton/toque ----
@@ -1654,7 +1686,7 @@ int main() {
                     fprintf(fw, "settings.resume_on_headphone = %d\n", resumeOnHeadphone ? 1 : 0);
                     fprintf(fw, "settings.save_playback_pos = %d\n",   savePlaybackPos ? 1 : 0);
                     fprintf(fw, "settings.screen_timeout = %d\n",      screenTimeoutSec);
-                    fprintf(fw, "settings.screen_off_mode = %d\n",     screenOffMode ? 1 : 0);
+                    fprintf(fw, "settings.screen_off_mode = %d\n",     screenOffMode);
                     fprintf(fw, "settings.wifi_off = %d\n",            wifiOff ? 1 : 0);
                     fprintf(fw, "settings.speedup = %d\n",             speedupEnabled ? 1 : 0);
                     fprintf(fw, "settings.fps = %d\n",                 renderFps);
@@ -1713,6 +1745,9 @@ int main() {
         }
 
         // ---- Pantalla inferior ----
+        // Con el backlight inferior apagado (modo "Solo inferior") no se
+        // dibuja nada en ella: nadie la ve y la GPU trabaja la mitad.
+        if (scrPower != ScrPower::BotOff) {
         C2D_TargetClear(bot, theme.getColor("color.bg_bottom", Color(26,26,38)).abgr());
         C2D_SceneBegin(bot);
 
@@ -1759,6 +1794,7 @@ int main() {
 
         // Toast sobre la pantalla inferior
         drawToast(textBuf, toast);
+        }   // fin del if de pantalla inferior encendida
 
         C3D_FrameEnd(0);
 

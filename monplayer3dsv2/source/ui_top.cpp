@@ -96,37 +96,11 @@ static std::string pathStem(const std::string& path) {
 }
 
 // -----------------------------------------------------------------------
-// uiTopDraw — dibuja la pantalla superior completa
-// Llamado desde main.cpp cada frame entre SceneBegin(top) y SceneBegin(bot).
+// Barra de estado (y=0..14): auriculares + sleep timer (izq), fecha/hora
+// (centro), bateria (der). Compartida por la vista normal y la de letras.
 // -----------------------------------------------------------------------
-void uiTopDraw(C2D_TextBuf        buf,
-               const TopStatus&   status,
-               const TopColors&   colors,
-               const TopLayout&   layout,
-               const LoadedImage& cover,
-               const Track*       cur,
-               float              trackPos,
-               float              trackLen,
-               const TopVisualizer& vis,
-               bool               showFn,
-               bool               liked,
-               float              clockSec) {
-
-    // Caratula: tamaño/posicion dinamicos desde el layout (editor de tema).
-    float coverSize = layout.coverSize;
-    if (coverSize < 32.f)  coverSize = 32.f;
-    if (coverSize > 192.f) coverSize = 192.f;   // cabe en la zona izquierda
-    const float COVER_SIZE = coverSize;
-    const float COVER_X    = (LEFT_W - COVER_SIZE) * 0.5f;
-    const float COVER_Y    = CONTENT_Y + (CONTENT_H - COVER_SIZE) * 0.5f;
-    const float COVER_R    = layout.coverRadius;
-
-    // ---- Fondo ----
-    C2D_DrawRectSolid(0, 0, 0.1f, 400.f, 240.f, colors.bg);
-
-    // ================================================================
-    // BARRA DE ESTADO (y=0..14)
-    // ================================================================
+static void drawStatusBar(C2D_TextBuf buf, const TopStatus& status,
+                          const TopColors& colors) {
     C2D_DrawRectSolid(0, 0, 0.2f, 400.f, STATUS_H - 1.f, colors.panel);
     C2D_DrawRectSolid(0, STATUS_H - 1.f, 0.2f, 400.f, 1.f, colors.sep);
 
@@ -181,6 +155,38 @@ void uiTopDraw(C2D_TextBuf        buf,
             fillRR(bx + 1.f, by + 1.f, 0.41f, fill, 6.f, 1.f, fillCol);
         C2D_DrawRectSolid(bx + 13.f, by + 2.f, 0.41f, 2.f, 4.f, colors.dim & 0x66FFFFFF);
     }
+}
+
+// -----------------------------------------------------------------------
+// uiTopDraw — dibuja la pantalla superior completa
+// Llamado desde main.cpp cada frame entre SceneBegin(top) y SceneBegin(bot).
+// -----------------------------------------------------------------------
+void uiTopDraw(C2D_TextBuf        buf,
+               const TopStatus&   status,
+               const TopColors&   colors,
+               const TopLayout&   layout,
+               const LoadedImage& cover,
+               const Track*       cur,
+               float              trackPos,
+               float              trackLen,
+               const TopVisualizer& vis,
+               bool               showFn,
+               bool               liked,
+               float              clockSec) {
+
+    // Caratula: tamaño/posicion dinamicos desde el layout (editor de tema).
+    float coverSize = layout.coverSize;
+    if (coverSize < 32.f)  coverSize = 32.f;
+    if (coverSize > 192.f) coverSize = 192.f;   // cabe en la zona izquierda
+    const float COVER_SIZE = coverSize;
+    const float COVER_X    = (LEFT_W - COVER_SIZE) * 0.5f;
+    const float COVER_Y    = CONTENT_Y + (CONTENT_H - COVER_SIZE) * 0.5f;
+    const float COVER_R    = layout.coverRadius;
+
+    // ---- Fondo ----
+    C2D_DrawRectSolid(0, 0, 0.1f, 400.f, 240.f, colors.bg);
+
+    drawStatusBar(buf, status, colors);
 
     // ================================================================
     // SEPARADOR VERTICAL izq/der (z bajo, se redibuja despues de las mascaras)
@@ -302,5 +308,99 @@ void uiTopDraw(C2D_TextBuf        buf,
         // Relleno
         if (frac > 0.01f)
             fillRR(TX, Y_BAR, 0.62f, TW * frac, BAR_H, 2.f, colors.bar);
+    }
+}
+
+// -----------------------------------------------------------------------
+// uiTopDrawLyrics — vista de letras (boton [letra] de la pestaña Actual).
+//   - status bar normal arriba
+//   - portada pequeña arriba a la DERECHA, titulo/artista a su izquierda
+//   - 3 lineas de letra centradas: pasada (tenue) / actual / siguiente (tenue)
+//   - barra de progreso abajo
+// -----------------------------------------------------------------------
+void uiTopDrawLyrics(C2D_TextBuf        buf,
+                     const TopStatus&   status,
+                     const TopColors&   colors,
+                     const LoadedImage& cover,
+                     const Track*       cur,
+                     float              trackPos,
+                     float              trackLen,
+                     bool               showFn,
+                     const char*        prevLine,
+                     const char*        curLine,
+                     const char*        nextLine,
+                     bool               noLyrics) {
+    C2D_DrawRectSolid(0, 0, 0.1f, 400.f, 240.f, colors.bg);
+    drawStatusBar(buf, status, colors);
+
+    // ---- Cabecera: portada pequeña a la derecha + titulo a su izquierda ----
+    const float HDR_Y = STATUS_H + 6.f;          // y=20
+    const float COV_S = 44.f;
+    const float COV_X = 400.f - COV_S - 10.f;    // x=346
+    if (cover.ok)
+        uiDrawGridTile(cover, COV_X, HDR_Y, 0.58f, COV_S, 4.f,
+                       colors.panel, 2.f, 1.f, 0xFF000000u, 0xFF4D4949u);
+    else
+        uiDrawCoverPlaceholder(COV_X, HDR_Y, 0.58f, COV_S,
+                               colors.panel, colors.accent);
+
+    if (cur) {
+        std::string title = showFn ? pathStem(cur->path)
+                            : (cur->title.empty() ? cur->filename : cur->title);
+        uiDrawTextEllipsis(buf, title, 12.f, HDR_Y + 6.f, COV_X - 24.f,
+                           0.50f, colors.text, 0.5f);
+        if (!showFn && !cur->artist.empty())
+            uiDrawTextEllipsis(buf, cur->artist, 12.f, HDR_Y + 26.f,
+                               COV_X - 24.f, 0.42f, colors.accent, 0.5f);
+    }
+
+    // ---- Letra: 3 lineas centradas en la zona media ----
+    // Las lineas muy largas se encogen para caber en pantalla.
+    auto drawCenter = [&](const char* s, float y, float scale, u32 col) {
+        if (!s || !*s) return;
+        C2D_Text t; C2D_TextBufClear(buf);
+        if (!uiParseText(&t, buf, s)) return;
+        float tw, th;
+        C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
+        if (tw > 384.f) {
+            scale *= 384.f / tw;
+            C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
+        }
+        C2D_DrawText(&t, C2D_WithColor,
+                     uiSnapCoord((400.f - tw) * 0.5f), uiSnapCoord(y),
+                     0.5f, scale, scale, col);
+    };
+
+    if (noLyrics) {
+        drawCenter("No hay letra para esta cancion", 116.f, 0.50f, colors.dim);
+        drawCenter("(archivo .lrc con el mismo nombre que la cancion)",
+                   140.f, 0.38f, colors.dim & 0x88FFFFFFu);
+    } else {
+        u32 dimLine = colors.text & 0x55FFFFFFu;
+        drawCenter(prevLine, 102.f, 0.46f, dimLine);
+        drawCenter(curLine,  128.f, 0.56f, colors.text);
+        drawCenter(nextLine, 160.f, 0.46f, dimLine);
+        // Antes de la primera linea con timestamp: puntos de espera.
+        if (!curLine && !prevLine)
+            drawCenter("...", 128.f, 0.56f, colors.dim);
+    }
+
+    // ---- Barra de progreso abajo ----
+    {
+        const float BAR_X = 50.f, BAR_W = 300.f;
+        const float BAR_Y = 224.f, BAR_H = 4.f;
+        char tcur[16], ttot[16];
+        uiFormatTime(tcur, sizeof(tcur), (double)trackPos);
+        uiFormatTime(ttot, sizeof(ttot), (double)trackLen);
+        uiDrawTextEllipsis(buf, tcur, 10.f, BAR_Y - 4.f, 38.f,
+                           0.36f, colors.dim, 0.5f);
+        uiDrawTextEllipsis(buf, ttot, BAR_X + BAR_W + 6.f, BAR_Y - 4.f, 40.f,
+                           0.36f, colors.dim, 0.5f);
+        fillRR(BAR_X, BAR_Y, 0.4f, BAR_W, BAR_H, 2.f, colors.sep);
+        float frac = (trackLen > 0.f) ? trackPos / trackLen : 0.f;
+        if (frac < 0.f) frac = 0.f;
+        if (frac > 1.f) frac = 1.f;
+        if (frac > 0.01f)
+            fillRR(BAR_X, BAR_Y, 0.45f, BAR_W * frac, BAR_H, 2.f, colors.bar);
     }
 }

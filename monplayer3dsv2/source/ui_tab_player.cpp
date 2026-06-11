@@ -22,11 +22,12 @@ static const float BTN_ROW1_Y = TAB_Y0 + 26.f;   // y=50
 static const float BTN_ROW2_Y = BTN_ROW1_Y + BTN_H + 10.f;  // y=100
 static const float BTN_X[3]   = { BTN_MARG, BTN_MARG+BTN_W+BTN_GAP, BTN_MARG+2*(BTN_W+BTN_GAP) };
 
-// 2 botones inferiores: Temporizador (izquierda) / Favorito (derecha)
+// 3 botones inferiores: Temporizador (izq) / Letra (centro) / Favorito (der)
 static const float BOT_H       = 26.f;
 static const float BOT_Y       = 240.f - BOT_H - 4.f;   // y=210
 static const float BOT_W       = 100.f;
 static const float BOT_TIMER_X = 4.f;                   // izquierda
+static const float BOT_LYR_X   = 110.f;                 // centro
 static const float BOT_FAV_X   = 320.f - BOT_W - 4.f;   // derecha (x=216)
 
 // Seek bar — centrada verticalmente entre controles y botones inferiores
@@ -173,8 +174,9 @@ TabPlayerResult uiTabPlayerUpdate(TabPlayerState& st,
                 if (col == 2) r.cycleRepeat   = true;
             }
         }
-        // 2 botones inferiores: Temporizador (izq) / Favorito (der)
+        // 3 botones inferiores: Temporizador (izq) / Letra (centro) / Favorito (der)
         if (hitBot(tx, ty, BOT_TIMER_X)) r.cycleSleepTimer = true;  // main cicla el timer
+        if (hitBot(tx, ty, BOT_LYR_X))   r.toggleLyrics = true;
         if (hitBot(tx, ty, BOT_FAV_X))   r.toggleLike = true;
     }
 
@@ -213,7 +215,8 @@ void uiTabPlayerDraw(C2D_TextBuf          buf,
                      float                trackPos,
                      float                trackLen,
                      bool                 liked,
-                     int                  sleepRemainMin) {
+                     int                  sleepRemainMin,
+                     bool                 lyricsOn) {
 
     C2D_DrawRectSolid(0, TAB_Y0, 0.1f, 320.f, 240.f - TAB_Y0, col.bg);
 
@@ -318,6 +321,18 @@ void uiTabPlayerDraw(C2D_TextBuf          buf,
             // Solo la luna centrada (timer apagado)
             icoMoon(BOT_TIMER_X + BOT_W*0.5f, botCY, 6.f, cc, fill);
         }
+    }
+
+    // Letra (icono de tres lineas de texto; resaltado con la vista activa)
+    {
+        u32 fill   = lyricsOn ? col.btnOnFill   : col.btnFill;
+        u32 border = lyricsOn ? col.btnOnBorder : col.btnBorder;
+        uiDrawRoundRectBorder(BOT_LYR_X, BOT_Y, 0.4f, BOT_W, BOT_H, 5.f, fill, border, 1.f);
+        u32 cc = lyricsOn ? col.accent : (col.dim & 0xCCFFFFFF);
+        float cx = BOT_LYR_X + BOT_W * 0.5f;
+        C2D_DrawRectSolid(cx - 8.f, botCY - 5.f, 0.5f, 16.f, 2.f, cc);
+        C2D_DrawRectSolid(cx - 8.f, botCY - 1.f, 0.5f, 12.f, 2.f, cc);
+        C2D_DrawRectSolid(cx - 8.f, botCY + 3.f, 0.5f, 16.f, 2.f, cc);
     }
 
     // Favorito (corazon centrado)

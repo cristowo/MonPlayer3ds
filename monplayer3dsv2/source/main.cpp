@@ -42,6 +42,7 @@
 #include "ui_tab_player.h"
 #include "ui_tab_playlists.h"
 #include "ui_tab_settings.h"
+#include "lyrics.h"
 
 // -----------------------------------------------------------------------
 // Constantes de la interfaz
@@ -868,6 +869,12 @@ int main() {
 
     int  activeTab     = TAB_PLAYLISTS;
     bool inThemeEditor = false;
+
+    // Vista de letras (.lrc) en la pantalla superior. lyricsMode lo alterna
+    // el boton [letra] de la pestaña Actual; el .lrc se carga perezosamente
+    // cuando la vista esta activa y cambia la cancion.
+    bool   lyricsMode = false;
+    Lyrics lyrics;
 
     // -----------------------------------------------------------------------
     // Estado de la barra de estado superior
@@ -1839,6 +1846,9 @@ int main() {
             }
             if (res.seekDone && audioOk)
                 audio.seekTo((double)(res.seekFrac * trackLen));
+            if (res.toggleLyrics) {
+                lyricsMode = !lyricsMode;
+            }
             if (res.cycleSleepTimer) {
                 // Ciclar: 0 → 15 → 30 → 45 → 60 → 0 minutos
                 static const int kOpts[] = {0, 15, 30, 45, 60};
@@ -2172,13 +2182,44 @@ int main() {
             // Si la cancion no tiene caratula embebida, usar el default_cover.png.
             const LoadedImage& coverToShow =
                 currentCover.ok ? currentCover : defaultCoverImg;
-            uiTopDraw(textBuf, topStatus, topColors, topLayout,
-                      coverToShow,
-                      haveMusic ? pl.current() : nullptr,
-                      trackPos, trackLen,
-                      vis,
-                      showFilename, liked,
-                      clock);
+            const Track* curT = haveMusic ? pl.current() : nullptr;
+
+            // Vista de letras: activa, con cancion sonando. Sin cancion se
+            // vuelve a la vista normal (que muestra su propio placeholder).
+            if (lyricsMode && curT && audioOk && audio.hasTrack()) {
+                // (Re)cargar el .lrc si cambio la cancion. forPath se queda
+                // apuntando a la cancion aunque no haya .lrc: no se reintenta.
+                if (lyrics.forPath != curT->path)
+                    lyrics.loadForSong(curT->path);
+
+                const char* pv = nullptr;
+                const char* cu = nullptr;
+                const char* nx = nullptr;
+                if (lyrics.ok) {
+                    int li = lyrics.indexAt(audio.positionSeconds());
+                    if (li >= 0)
+                        cu = lyrics.lines[(size_t)li].text.c_str();
+                    if (li - 1 >= 0)
+                        pv = lyrics.lines[(size_t)(li - 1)].text.c_str();
+                    if (li + 1 < (int)lyrics.lines.size())
+                        nx = lyrics.lines[(size_t)(li + 1)].text.c_str();
+                    // Antes de la primera linea: mostrarla como "siguiente".
+                    if (li < 0 && !lyrics.lines.empty())
+                        nx = lyrics.lines[0].text.c_str();
+                }
+                uiTopDrawLyrics(textBuf, topStatus, topColors,
+                                coverToShow, curT,
+                                trackPos, trackLen, showFilename,
+                                pv, cu, nx, !lyrics.ok);
+            } else {
+                uiTopDraw(textBuf, topStatus, topColors, topLayout,
+                          coverToShow,
+                          curT,
+                          trackPos, trackLen,
+                          vis,
+                          showFilename, liked,
+                          clock);
+            }
         }
 
         // ---- Pantalla inferior ----
@@ -2205,7 +2246,8 @@ int main() {
             uiTabPlayerDraw(textBuf, tabPlayer, playerColors,
                             plName, posIdx, total,
                             playing, shuffle, rpt,
-                            trackPos, trackLen, liked, sleepRemain);
+                            trackPos, trackLen, liked, sleepRemain,
+                            lyricsMode);
         }
         else if (activeTab == TAB_PLAYLISTS) {
             std::string curSongPath = (haveMusic && pl.current()) ? pl.current()->path : "";

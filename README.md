@@ -39,6 +39,7 @@ Ambas viven en su propia carpeta dentro del repo y comparten el mismo motor de a
 | Apagar WiFi al iniciar | — | Opción en Ajustes |
 | Modo rápido New 3DS (804 MHz) | Siempre activo | Conmutable en Ajustes |
 | Carátula pixelada (pixel art) | — | Opción en Ajustes (3 niveles) |
+| Letras sincronizadas (.lrc) | — | Botón Letra en la pestaña Actual |
 | Buscador de canciones | ✅ (lupa) | ✅ (lupa, con vista de resultados filtrada) |
 | Editor de tema | ✅ (`SELECT`) | ✅ (`SELECT` o pestaña Ajustes) |
 
@@ -61,6 +62,7 @@ sdmc:/3ds/MonPlayer3ds/
 ├── playlists/          ← carpetas de música (una carpeta = un playlist)
 │   ├── Rock/
 │   │   ├── cancion1.mp3
+│   │   ├── cancion1.lrc ← letra sincronizada opcional (v2, mismo nombre)
 │   │   ├── cancion2.flac
 │   │   ├── cover.png   ← icono opcional del playlist
 │   │   └── .metacache  ← caché binaria automática de metadatos
@@ -128,6 +130,9 @@ El motor de reproducción y los sistemas de datos son los mismos en ambas versio
 | Historial (`history.txt`) | ✅ | ✅ | Cada canción que empieza a sonar se registra (título, artista, ruta). Últimas 50 entradas. En v2 se mantiene en memoria y se vuelca a la SD cada 5 pistas y al salir (menos escrituras = menos batería). |
 | Sleep real + clock reducido (tapa cerrada) | — | ✅ | Solo v2 — ver [Comportamiento con tapa y auriculares](#comportamiento-con-tapa-y-auriculares). |
 | Timeout de pantalla (tapa abierta) | — | ✅ | Tras N segundos sin tocar nada: atenuar el brillo, apagar ambas pantallas o solo la inferior. Configurable en Ajustes → Energía. |
+| Letras sincronizadas (.lrc) | — | ✅ | Vista de letras en la pantalla superior, sincronizada con la posición real del audio. Formato LRC estándar. |
+| Cola de reproducción | — | ✅ | "Reproducir a continuación" con `X` o desde el menú contextual; se insertan tras la canción actual y persisten en la sesión. |
+| Orden de playlist estable | — | ✅ | Las carpetas conservan el orden conocido entre sesiones (vía `.metacache`); las canciones nuevas (copiadas o añadidas desde el PC) entran al final. |
 | Render a fps configurables | — | ✅ | La interfaz se dibuja a 15/20/30/60 fps; la lógica y el input siguen a 60 Hz, así que el táctil responde igual. Menos fps = menos GPU = más batería. |
 | Apagar WiFi | — | ✅ | Desactiva la radio WiFi al iniciar (mismo interruptor que el menú HOME; persiste al salir). |
 | Carátula pixelada | — | ✅ | Reduce la carátula a una rejilla de 60/45/30 px (box filter) y la escala en GPU con nearest-neighbor: pixel art nítido, sin coste extra. |
@@ -328,15 +333,40 @@ Cambio de pestaña: toque en el tab bar o `D-pad ←/→`.
 │  [nombre playlist]                  X / Y  │  ← mini-header
 │  [SHF]  [PREV]  [▶/⏸]  [⏹]  [NEXT]  [RPT] │  ← 6 botones
 │  0:42 ══════════════░░░░░░░ 3:21    ←drag  │  ← seek bar interactiva
-│  [🌙 Temporizador]            [♥ Favorito] │  ← 2 botones
+│  [🌙 Temporizador]  [≡ Letra] [♥ Favorito] │  ← 3 botones
 └────────────────────────────────────────────┘  y=240
 ```
 
 - **6 botones de control**: Shuffle, Anterior, Play/Pausa, Detener, Siguiente, Repeat (Off → All → One). Resaltan según estado.
 - **Seek bar interactiva**: arrastre táctil para buscar posición.
 - **Botón Temporizador** (izquierda): cicla el apagado automático 0 → 15 → 30 → 45 → 60 min. Muestra los minutos restantes.
+- **Botón Letra** (centro): alterna la vista de letras sincronizadas en la pantalla superior (ver abajo).
 - **Botón Favorito** (derecha): marca/desmarca la canción actual; cambia de color según estado.
 - **Mini-header**: nombre del playlist + posición `X/Y`. Tocar → va a la pestaña Playlists.
+
+### Letras sincronizadas (.lrc)
+
+Coloca junto a cada canción un archivo **`.lrc` con el mismo nombre** (`cancion.mp3` → `cancion.lrc`) en formato LRC estándar (`[mm:ss.xx]Texto`; se admiten varios timestamps por línea y el tag `[offset:ms]`). Al activar el botón Letra, la pantalla superior cambia a:
+
+```
+┌─────────────────────────────────────────────────┐
+│ 🎧              15/12  12:34            🔋 85%   │  ← status bar
+│  Nombre cancion                          ┌────┐ │
+│  Artista                                 │COVER│ │  ← portada mini (44px)
+│                                          └────┘ │
+│              linea que ya paso (tenue)          │
+│           LINEA QUE ESTA SONANDO                │  ← opacidad completa
+│             linea siguiente (tenue)             │
+│                                                 │
+│  0:42  ═══════════════════░░░░░░░░░░░  3:21     │  ← barra de progreso
+└─────────────────────────────────────────────────┘
+```
+
+- La línea actual se sincroniza con la posición real del audio (los seeks la actualizan al instante); las líneas muy largas se encogen para caber.
+- Si la canción no tiene `.lrc`, se muestra "No hay letra para esta canción".
+- La vista persiste al cambiar de canción (carga la letra de la nueva automáticamente) y combina bien con el modo de ahorro "Solo inferior" o "Tenue + inferior".
+
+**De dónde sacar los `.lrc`**: [lrclib.net](https://lrclib.net) (base de datos libre, descarga directa, sin registro) para canciones sueltas, o **LRCGET** (app open source de escritorio) para descargar en lote los `.lrc` de una carpeta de música entera con el nombre correcto. Busca siempre letras "synced"/"synchronized" — las "plain" no llevan timestamps y se ignoran. Para crear una a mano: LRC Maker (web). UTF-8 con o sin BOM, tildes incluidas.
 
 ### Pestaña "Playlists"
 
@@ -363,7 +393,7 @@ Dos sub-vistas que se alternan.
 
 **Ordenar** (`[AZ]`): cicla Original → Título → Artista → Duración. Si el playlist visible es el que suena, el orden de reproducción también cambia (la canción actual sigue sonando). Ordenar desactiva el shuffle, y activar shuffle vuelve a "Original".
 
-**Copiar / Mover / Eliminar**: la copia se verifica por tamaño antes de dar por buena (al mover, el origen solo se borra si el destino quedó bien escrito). Los favoritos siguen a la canción al moverla y se limpian al eliminarla. Si la canción afectada es la que suena, se detiene y se reanuda con la siguiente; durante una copia la música solo se pausa un momento y continúa donde estaba.
+**Copiar / Mover / Eliminar**: la copia se verifica por tamaño antes de dar por buena (al mover, el origen solo se borra si el destino quedó bien escrito). Los favoritos siguen a la canción al moverla y se limpian al eliminarla. Si la canción afectada es la que suena, se detiene y se reanuda con la siguiente; durante una copia la música solo se pausa un momento y continúa donde estaba. Mientras se copia/mueve se muestra una **barra de progreso** con el nombre del archivo, y la canción **se añade al final** del playlist destino (el orden de cada playlist es estable entre sesiones: lo nuevo siempre entra al final).
 
 **Buscador** (`[🔍]`): abre el teclado del sistema y filtra la lista para mostrar **solo las coincidencias** (título, artista, álbum y nombre de archivo, sin distinguir mayúsculas). El encabezado muestra la búsqueda y el número de resultados; cada canción conserva su número original en el playlist. Dentro de los resultados funciona todo igual (tocar/`A` reproduce, `Y` favorito, scroll). Para salir: `B`, tocar de nuevo `[🔍]`, o `[···]`. Al cambiar de playlist la búsqueda se descarta.
 
@@ -427,7 +457,7 @@ Con la pantalla apagada por el timeout de Energía, cualquier botón o toque (sa
 | Tap en el tab bar | Cambiar de pestaña |
 | Botones de la pestaña Actual | Shuffle / Prev / Play-Pausa / Stop / Next / Repeat |
 | Arrastrar seek bar | Buscar posición en la canción |
-| Tap en Temporizador / Favorito | Ciclar apagado automático / marcar favorito |
+| Tap en Temporizador / Letra / Favorito | Ciclar apagado automático / vista de letras / marcar favorito |
 | Tap o arrastrar listas | Reproducir/abrir, o scroll con inercia |
 | Mantener pulsada una canción (~0,5 s) | Abrir el menú contextual (cola / copiar / mover / eliminar) |
 | Tap en scrollbar | Salto instantáneo |

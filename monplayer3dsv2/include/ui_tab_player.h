@@ -45,6 +45,7 @@ struct TabPlayerResult {
     bool cycleRepeat     = false;
     bool toggleLike      = false;
     bool cycleSleepTimer = false;   // usuario toco el boton del timer (main cicla)
+    bool toggleLyrics    = false;   // boton [letra]: alternar la vista de letras
     bool seekDone        = false;
     float seekFrac       = 0.f;
 };
@@ -57,6 +58,7 @@ TabPlayerResult uiTabPlayerUpdate(TabPlayerState&   st,
                                   bool              tActive);
 
 // sleepRemainMin: minutos restantes del timer (0 = apagado), para el boton Zzz.
+// lyricsOn: la vista de letras esta activa (resalta el boton [letra]).
 void uiTabPlayerDraw(C2D_TextBuf          buf,
                      const TabPlayerState& st,
                      const PlayerColors&  col,
@@ -69,4 +71,5 @@ void uiTabPlayerDraw(C2D_TextBuf          buf,
                      float                trackPos,
                      float                trackLen,
                      bool                 liked,
-                     int                  sleepRemainMin);
+                     int                  sleepRemainMin,
+                     bool                 lyricsOn);

@@ -80,3 +80,21 @@ void uiTopDraw(C2D_TextBuf        buf,
                bool               showFn,
                bool               liked,
                float              clockSec);
+
+// Vista de letras (alternativa a uiTopDraw, boton [letra] de la pestaña
+// Actual): portada pequeña arriba a la derecha + titulo, tres lineas de
+// letra centradas (pasada/actual/siguiente, las laterales atenuadas) y
+// barra de progreso abajo. prev/cur/next pueden ser nullptr (fila vacia).
+// noLyrics=true muestra el aviso de que la cancion no tiene .lrc.
+void uiTopDrawLyrics(C2D_TextBuf        buf,
+                     const TopStatus&   status,
+                     const TopColors&   colors,
+                     const LoadedImage& cover,
+                     const Track*       cur,
+                     float              trackPos,
+                     float              trackLen,
+                     bool               showFn,
+                     const char*        prevLine,
+                     const char*        curLine,
+                     const char*        nextLine,
+                     bool               noLyrics);

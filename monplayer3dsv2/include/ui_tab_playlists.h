@@ -46,12 +46,25 @@ struct TabPlaylistsState {
     float searchScrollF = 0.f;
     int   searchCursor  = 0;
 
+    // Orden de la lista (boton del header, lo aplica main)
+    int   sortMode      = 0;     // 0=original 1=titulo 2=artista 3=duracion
+
+    // Menu contextual de cancion (long-press sobre una fila)
+    //   0=cerrado · 1=opciones · 2=elegir playlist destino · 3=confirmar borrado
+    int   menuOpen      = 0;
+    int   menuSongIdx   = -1;    // indice de orden en viewPl de la cancion
+    int   menuCursor    = 0;     // opcion activa del modal de opciones
+    bool  menuIsMove    = false; // el picker es para mover (true) o copiar
+    float menuPlScroll  = 0.f;   // scroll del picker de playlists
+    int   menuPlCursor  = 0;     // cursor del picker (indice en la lista elegible)
+
     // Touch
     bool  touchMoved    = false;
     float touchStartY   = 0.f;
     float touchLastY    = 0.f;
     float touchVelocity = 0.f;
     int   touchStartRow = -1;    // fila tocada al inicio del gesto
+    int   touchHoldFrames = 0;   // frames manteniendo el toque (long-press)
     enum class TouchZone { None, SongList, SongSB, CatList, CatSB,
                            BtnBack, BtnSearch, BtnJump } touchZone = TouchZone::None;
 
@@ -82,6 +95,17 @@ struct TabPlaylistsResult {
     bool     openSearch       = false; // abrir teclado de sistema
     bool     toggleLikeSong   = false; // Y en lista → favorito de la cancion
     int      likeSongIdx      = -1;    // indice de orden en viewPl
+    // Cola de reproduccion
+    bool     queueSong        = false; // X en lista → reproducir a continuacion
+    int      queueSongIdx     = -1;    // indice de orden en viewPl
+    // Ordenacion
+    bool     cycleSort        = false; // boton de orden → main aplica st.sortMode
+    // Operaciones de archivo (menu contextual de cancion)
+    bool     copySong         = false; // copiar fileOpSongIdx → fileOpDestIdx
+    bool     moveSong         = false; // mover fileOpSongIdx → fileOpDestIdx
+    bool     deleteSong       = false; // eliminar fileOpSongIdx de la SD
+    int      fileOpSongIdx    = -1;    // indice de orden en viewPl
+    int      fileOpDestIdx    = -1;    // indice de catalogo destino (copy/move)
     // Gestion de playlists
     bool     renamePlaylist   = false; // X en catalogo → teclado → rename
     int      renamePlIdx      = -1;
@@ -103,7 +127,7 @@ TabPlaylistsResult uiTabPlaylistsUpdate(TabPlaylistsState&      st,
                                         bool                    tJustReleased,
                                         bool                    tActive,
                                         int                     viewPlSize,
-                                        int                     catSize,
+                                        const PlaylistCatalog&  catalog,
                                         int                     curSongRow);
 
 // Dibuja la sub-vista activa.

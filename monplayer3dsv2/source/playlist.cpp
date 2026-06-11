@@ -53,8 +53,12 @@ static float readF32(FILE* f) {
     uint32_t u = readU32(f); float v; memcpy(&v, &u, 4); return v;
 }
 
+// orderOut (opcional): claves en el orden en que estan guardadas en el
+// archivo de cache — es el orden que tenia el playlist la ultima vez que
+// se persistio, y se usa para mantener un orden estable entre sesiones.
 static void loadMetaCache(const std::string& dir,
-                          std::unordered_map<std::string,CachedMeta>& out) {
+                          std::unordered_map<std::string,CachedMeta>& out,
+                          std::vector<std::string>* orderOut = nullptr) {
     std::string path = dir + "/.metacache";
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return;
@@ -70,7 +74,10 @@ static void loadMetaCache(const std::string& dir,
         cm.album       = readStr(f);
         cm.durationSec = readI32(f);
         cm.replayGainDb= readF32(f);
-        if (!fn.empty()) out[fn] = std::move(cm);
+        if (!fn.empty()) {
+            if (orderOut) orderOut->push_back(fn);
+            out[fn] = std::move(cm);
+        }
     }
     fclose(f);
 }
@@ -94,8 +101,10 @@ bool Playlist::load(const std::string& folderName) {
     std::string dir = "sdmc:/3ds/MonPlayer3ds/playlists/" + folderName;
 
     // Cargar cache de metadatos (evita re-leer ID3 si el archivo no cambio).
+    // cacheOrder conserva el orden con que se guardaron las pistas.
     std::unordered_map<std::string, CachedMeta> cache;
-    loadMetaCache(dir, cache);
+    std::vector<std::string> cacheOrder;
+    loadMetaCache(dir, cache, &cacheOrder);
 
     // Escaneo recursivo: recorre rootDir y subdirectorios
     std::function<void(const std::string&, const std::string&)> scanDir =
@@ -166,11 +175,30 @@ bool Playlist::load(const std::string& folderName) {
         };
     scanDir(dir, "");
 
-    // Orden inicial por nombre de archivo; se actualiza al cargarse los metadatos.
-    std::sort(tracks_.begin(), tracks_.end(),
-              [](const Track& a, const Track& b){
-                  return a.filename < b.filename;
-              });
+    // Orden estable entre sesiones: las pistas ya conocidas conservan el
+    // orden del .metacache (el que tenia el playlist la ultima vez), y las
+    // NUEVAS (recien copiadas/añadidas) van al FINAL, alfabeticamente entre
+    // ellas. En un playlist sin cache (primera vez) queda todo alfabetico.
+    {
+        std::unordered_map<std::string, size_t> rank;
+        rank.reserve(cacheOrder.size());
+        for (size_t i = 0; i < cacheOrder.size(); ++i)
+            rank.emplace(cacheOrder[i], i);
+        const size_t unknownRank = cacheOrder.size();
+        auto keyOf = [&](const Track& t) -> std::string {
+            return t.path.size() > dir.size() + 1
+                   ? t.path.substr(dir.size() + 1) : t.path;
+        };
+        std::stable_sort(tracks_.begin(), tracks_.end(),
+            [&](const Track& a, const Track& b) {
+                auto ia = rank.find(keyOf(a));
+                auto ib = rank.find(keyOf(b));
+                size_t ra = (ia != rank.end()) ? ia->second : unknownRank;
+                size_t rb = (ib != rank.end()) ? ib->second : unknownRank;
+                if (ra != rb) return ra < rb;
+                return a.filename < b.filename;
+            });
+    }
 
     rebuildOrder();
     return !tracks_.empty();

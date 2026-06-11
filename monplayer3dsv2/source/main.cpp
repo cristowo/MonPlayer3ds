@@ -19,6 +19,7 @@
 #include <cmath>
 #include <atomic>
 #include <algorithm>
+#include <functional>
 #include <time.h>
 #include <sys/stat.h>
 #include <cstring>
@@ -113,6 +114,49 @@ static void logHistory(const std::string& title, const std::string& artist,
 // -----------------------------------------------------------------------
 // Utilidades de archivo (reutilizadas de v1)
 // -----------------------------------------------------------------------
+
+// Tamano de un archivo en bytes, o -1 si no existe.
+static long fileSizeOf(const std::string& p) {
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+// Copia src -> dst. Devuelve true SOLO si el destino queda escrito en la SD
+// con exactamente el mismo numero de bytes que la fuente. Esto evita que un
+// fallo silencioso de escritura (o una truncacion) se tome por exito — algo
+// critico al MOVER, porque la fuente solo se borra si esto devuelve true.
+// onProgress (opcional): se llama tras cada bloque con los bytes ya escritos,
+// para que el llamador pueda dibujar una barra de progreso.
+static bool copyFile(const std::string& src, const std::string& dst,
+                     const std::function<void(unsigned long long)>& onProgress = nullptr) {
+    if (src == dst) return false;   // abrir el mismo archivo en "wb" lo truncaria a 0
+    FILE* fi = fopen(src.c_str(), "rb");
+    if (!fi) return false;
+    FILE* fo = fopen(dst.c_str(), "wb");
+    if (!fo) { fclose(fi); return false; }
+    // 64KB en HEAP: el stack del hilo principal de un 3DSX es de solo 32KB,
+    // asi que un buffer local de 64KB lo desbordaba y colgaba la consola
+    // (este era el bug de copiar/mover, heredado de v1).
+    std::vector<char> buf(65536);
+    size_t n; bool ok = true;
+    unsigned long long written = 0;
+    while ((n = fread(buf.data(), 1, buf.size(), fi)) > 0) {
+        if (fwrite(buf.data(), 1, n, fo) != n) { ok = false; break; }
+        written += n;
+        if (onProgress) onProgress(written);
+    }
+    if (fflush(fo) != 0) ok = false;   // fuerza el volcado del buffer a la SD
+    fclose(fi);
+    if (fclose(fo) != 0) ok = false;   // fclose tambien puede fallar al escribir
+    if (ok) {
+        // Relee el tamano real en disco: confirma que la copia se persistio.
+        long ds = fileSizeOf(dst);
+        if (ds < 0 || (unsigned long long)ds != written) ok = false;
+    }
+    if (!ok) remove(dst.c_str());
+    return ok;
+}
 
 
 static float clampf(float v, float lo, float hi) {
@@ -299,7 +343,7 @@ int main() {
         pixelCover        = (int)theme.getFloat("settings.pixel_cover",    0.f);
 
         if (screenTimeoutSec < 0) screenTimeoutSec = 0;
-        if (screenOffMode < 0 || screenOffMode > 2) screenOffMode = 1;
+        if (screenOffMode < 0 || screenOffMode > 3) screenOffMode = 1;
         if (renderFps != 15 && renderFps != 20 && renderFps != 30 && renderFps != 60)
             renderFps = 15;
         if (pixelCover != 0 && pixelCover != 60 && pixelCover != 45 && pixelCover != 30)
@@ -354,6 +398,10 @@ int main() {
     bool nextPreloaded = false;
     bool scanPending   = false;  // hay escaneo de fondo sin persistir en cache
     std::string lastGainPath;   // ultima ruta a la que se aplico ReplayGain
+    // Cola de reproduccion: nº de canciones encoladas ("a continuacion") que
+    // aun no han sonado. Solo sirve para apilar nuevas detras de las previas;
+    // se resetea al recargar pl, cambiar shuffle u ordenar.
+    int queuedPending  = 0;
 
     // Sleep timer (gestionado aqui para que cuente en cualquier pestaña y con
     // la tapa cerrada). sleepMins = preset activo (0=off); sleepFrames cuenta atras.
@@ -744,6 +792,7 @@ int main() {
             haveMusic    = loadPE(pe, pl);
             pl.setRepeat(Playlist::Repeat::All);
             playingPlIdx = (int)i;
+            queuedPending = 0;
             startMetaScan();
             startDurationScan();
             // No iniciar audio automaticamente: el usuario elige la cancion
@@ -778,6 +827,7 @@ int main() {
             pl.setRepeat(viewPl.repeat());
             pl.setShuffle(shuffle);
             playingPlIdx = activePlIdx;
+            queuedPending = 0;
             startMetaScan();
             startDurationScan();
             if (pe->isFavorites) saveSession("__favorites__");
@@ -896,6 +946,300 @@ int main() {
     Toast toast{};
 
     // -----------------------------------------------------------------------
+    // Cola de reproduccion: X (o el menu de cancion) inserta la cancion justo
+    // despues de la actual en el ORDEN de pl. La lista visible (viewPl) no se
+    // reordena, asi que el resto del reproductor no se entera: al avanzar, la
+    // siguiente es la encolada, y la sesion persiste el orden tal cual.
+    // -----------------------------------------------------------------------
+    auto queueSongNext = [&](int viewOrderIdx) {
+        if (!haveMusic || !audioOk || !audio.hasTrack()) {
+            toast.set("No hay reproduccion activa", true);
+            return;
+        }
+        if (activePlIdx != playingPlIdx) {
+            toast.set("Solo en el playlist en reproduccion", true);
+            return;
+        }
+        const Track* vt = viewPl.trackAtOrder((size_t)viewOrderIdx);
+        if (!vt) return;
+        const auto& ord = pl.order();
+        size_t cur  = pl.currentOrderIndex();
+        size_t from = (size_t)-1;
+        for (size_t i = 0; i < ord.size(); ++i) {
+            const Track* pt = pl.trackAtOrder(i);
+            if (pt && pt->path == vt->path) { from = i; break; }
+        }
+        if (from == (size_t)-1) return;
+        if (from == cur) { toast.set("Ya esta sonando", true); return; }
+
+        std::vector<size_t> newOrd(ord);
+        size_t val = newOrd[from];
+        newOrd.erase(newOrd.begin() + (long)from);
+        // Quitar un elemento anterior a la actual desplaza su indice.
+        size_t newCur   = (from < cur) ? cur - 1 : cur;
+        // Detras de la actual y de lo ya encolado, para apilar en orden.
+        size_t insertAt = newCur + 1 + (size_t)queuedPending;
+        if (insertAt > newOrd.size()) insertAt = newOrd.size();
+        newOrd.insert(newOrd.begin() + (long)insertAt, val);
+        pl.setOrder(newOrd, newCur);
+        queuedPending++;
+        // El "siguiente" precargado para gapless ya no vale: re-armar.
+        audio.setNext("");
+        nextPreloaded = false;
+        toast.set("Se reproducira a continuacion", false);
+    };
+
+    // -----------------------------------------------------------------------
+    // Ordenacion de la lista (boton [AZ] del header de Playlists).
+    // Reordena viewPl y, si es el playlist en reproduccion, tambien pl
+    // manteniendo la cancion actual sonando. Un orden explicito sustituye
+    // al shuffle, y la busqueda activa se descarta (sus indices caducan).
+    // -----------------------------------------------------------------------
+    auto applySort = [&](int mode) {
+        size_t n = viewPl.size();
+        if (n == 0) return;
+        auto sortTitle = [&](const Track* t) -> const std::string& {
+            return (showFilename || t->title.empty()) ? t->filename : t->title;
+        };
+        auto lowered = [](std::string s) {
+            for (auto& c : s) c = (char)tolower((unsigned char)c);
+            return s;
+        };
+        std::vector<size_t> ord(n);
+        for (size_t i = 0; i < n; ++i) ord[i] = i;
+        if (mode != 0) {
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                const Track* ta = viewPl.trackAtIndex(a);
+                const Track* tb = viewPl.trackAtIndex(b);
+                if (!ta || !tb) return a < b;
+                switch (mode) {
+                case 1: return lowered(sortTitle(ta)) < lowered(sortTitle(tb));
+                case 2: return lowered(ta->artist)    < lowered(tb->artist);
+                case 3: return ta->durationSec        < tb->durationSec;
+                }
+                return a < b;
+            });
+        }
+        if (shuffle) {
+            shuffle = false;
+            viewPl.setShuffle(false);
+            pl.setShuffle(false);
+        }
+        viewPl.setOrder(ord, 0);
+        if (haveMusic && playingPlIdx == activePlIdx) {
+            // pl comparte el indexado de tracks con viewPl (misma carpeta,
+            // mismo orden de carga): aplicar el mismo orden conservando la
+            // posicion de la cancion actual.
+            const Track* cur = pl.current();
+            std::string curPath = cur ? cur->path : "";
+            size_t pos = 0;
+            for (size_t i = 0; i < ord.size(); ++i) {
+                const Track* t = pl.trackAtIndex(ord[i]);
+                if (t && t->path == curPath) { pos = i; break; }
+            }
+            pl.setOrder(ord, pos);
+            queuedPending = 0;
+            audio.setNext("");
+            nextPreloaded = false;
+        }
+        songLikedCacheDirty = true;
+        tabPlaylists.songScrollF = 0.f;
+        tabPlaylists.songCursor  = 0;
+        tabPlaylists.searchOpen  = false;
+        tabPlaylists.searchResults.clear();
+        static const char* kSortNames[4] = {"Original", "Titulo", "Artista", "Duracion"};
+        toast.set(std::string("Orden: ") + kSortNames[mode & 3], false);
+    };
+
+    // Overlay de progreso para copiar/mover: dibuja un frame minimo en la
+    // pantalla inferior (la superior conserva su ultimo frame). Se llama
+    // pocas veces (cada ~4%) para no frenar la copia con esperas de VBlank.
+    // Seguro aqui: las operaciones corren en la fase de update, antes del
+    // C3D_FrameBegin del bucle normal, asi que no hay frame en vuelo.
+    auto drawFileOpProgress = [&](const char* verb, const std::string& name,
+                                  float frac) {
+        if (frac < 0.f) frac = 0.f;
+        if (frac > 1.f) frac = 1.f;
+        u32 pBg    = theme.getColor("color.bg_bottom", Color(26,26,38)).abgr();
+        u32 pPanel = theme.getColor("color.panel",     Color(17,17,32)).abgr();
+        u32 pText  = theme.getColor("color.text",      Color(237,237,239)).abgr();
+        u32 pAcc   = theme.getColor("color.accent",    Color(90,200,170)).abgr();
+        u32 pSep   = theme.getColor("color.separator", Color(37,37,58)).abgr();
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TargetClear(bot, pBg);
+        C2D_SceneBegin(bot);
+        uiDrawRoundRectBorder(40.f, 86.f, 0.5f, 240.f, 68.f, 6.f, pPanel, pAcc, 1.f);
+        uiDrawTextEllipsis(textBuf, verb, 52.f, 94.f, 216.f, 0.44f, pText, 0.6f);
+        uiDrawTextEllipsis(textBuf, name, 52.f, 112.f, 216.f, 0.36f,
+                           pText & 0xAAFFFFFFu, 0.6f);
+        C2D_DrawRectSolid(52.f, 132.f, 0.6f,  216.f,        8.f, pSep);
+        C2D_DrawRectSolid(52.f, 132.f, 0.65f, 216.f * frac, 8.f, pAcc);
+        C3D_FrameEnd(0);
+    };
+
+    // -----------------------------------------------------------------------
+    // Operaciones de archivo del menu de cancion (port de v1, con sus fixes):
+    //  - favoritos: updateKey al mover, quitar al eliminar
+    //  - pista actual: parar antes de mover/eliminar y reanudar despues;
+    //    al copiar solo se PAUSA (la posicion se conserva) para no pelear
+    //    con el decoder por la SD
+    //  - copia verificada por tamano: el origen solo se borra si el destino
+    //    quedo escrito de verdad
+    //  - el .metacache del destino se rellena en el siguiente escaneo
+    // op: 0=copiar 1=mover 2=eliminar. destIdx = indice de catalogo (copy/move).
+    // -----------------------------------------------------------------------
+    auto doSongFileOp = [&](int songIdx, int destIdx, int op) {
+        const Track* t = viewPl.trackAtOrder((size_t)songIdx);
+        if (!t) return;
+        std::string srcPath = t->path;
+        std::string srcKey  = FavoritesDB::pathToKey(srcPath);
+        bool wasCur     = (haveMusic && pl.current() && pl.current()->path == srcPath);
+        bool wasPlaying = audioOk && !audio.isPaused() && audio.hasTrack();
+
+        const PlaylistEntry* activePe =
+            (activePlIdx >= 0 && activePlIdx < (int)catalog.size())
+            ? catalog.at((size_t)activePlIdx) : nullptr;
+        bool activeIsFav = activePe && activePe->isFavorites;
+        bool activeIsM3U = activePe && activePe->isM3U;
+        std::string activeFolder = (activePe && !activeIsFav) ? activePe->folder : "";
+        std::string activeM3U    = activePe ? activePe->m3uFile : "";
+
+        // Identidades de las entradas activas: refreshCounts puede eliminar
+        // carpetas vacias y desplazar los indices del catalogo.
+        auto entryIdentity = [&](int idx) -> std::string {
+            const PlaylistEntry* pe = (idx >= 0 && idx < (int)catalog.size())
+                                      ? catalog.at((size_t)idx) : nullptr;
+            if (!pe) return "";
+            // Prefijos \x01/\x02 separados del resto del literal: un escape
+            // hex se traga los digitos hex siguientes ('f','a' lo son).
+            if (pe->isFavorites) return "\x01" "fav";
+            if (pe->isM3U)       return "\x02" + pe->m3uFile;
+            return pe->folder;
+        };
+
+        // Recarga viewPl (y pl si reproduce el mismo playlist) tras la op.
+        auto reloadActiveView = [&]() {
+            if (activeIsFav) {
+                std::vector<std::string> paths;
+                favDB.buildPaths(paths);
+                haveView = viewPl.loadFromPaths("Favoritos", paths);
+                if (playingPlIdx == activePlIdx)
+                    haveMusic = pl.loadFromPaths("Favoritos", paths);
+            } else if (activeIsM3U) {
+                std::string m3u = "sdmc:/3ds/MonPlayer3ds/playlists/" + activeM3U;
+                haveView = viewPl.loadFromM3U(m3u);
+                if (playingPlIdx == activePlIdx)
+                    haveMusic = pl.loadFromM3U(m3u);
+            } else {
+                haveView = viewPl.load(activeFolder);
+                if (playingPlIdx == activePlIdx)
+                    haveMusic = pl.load(activeFolder);
+            }
+            songLikedCacheDirty = true;
+            queuedPending = 0;
+            audio.setNext("");
+            nextPreloaded = false;
+            startViewDurationScan();
+            startViewMetaScan();
+            if (playingPlIdx == activePlIdx) { startDurationScan(); startMetaScan(); }
+            // Clamp del scroll/cursor a la lista nueva y descartar busqueda.
+            int nn = (int)viewPl.size();
+            if (tabPlaylists.songCursor >= nn) tabPlaylists.songCursor = nn > 0 ? nn-1 : 0;
+            float mx = (float)(nn - 8); if (mx < 0.f) mx = 0.f;
+            if (tabPlaylists.songScrollF > mx) {
+                tabPlaylists.songScrollF = mx;
+                tabPlaylists.songScrollV = 0.f;
+            }
+            tabPlaylists.searchOpen = false;
+            tabPlaylists.searchResults.clear();
+        };
+
+        if (op == 2) {
+            // ---- Eliminar de la SD ----
+            if (wasCur && audioOk) audio.stop();
+            remove(srcPath.c_str());
+            if (favDB.isLiked(srcKey)) favDB.toggle(srcKey);
+            reloadActiveView();
+            if (wasCur && haveMusic && audioOk && pl.current())
+                audio.play(pl.current()->path);
+            refreshCover();
+            toast.set("Cancion eliminada", false);
+        } else {
+            // ---- Copiar / Mover ----
+            bool isMove = (op == 1);
+            const PlaylistEntry* dest =
+                (destIdx >= 0 && destIdx < (int)catalog.size())
+                ? catalog.at((size_t)destIdx) : nullptr;
+            if (!dest || dest->isFavorites || dest->isM3U) return;
+
+            size_t sl = srcPath.rfind('/');
+            std::string fname  = (sl != std::string::npos) ? srcPath.substr(sl+1) : srcPath;
+            std::string srcDir = (sl != std::string::npos) ? srcPath.substr(0, sl) : "";
+            std::string destDir = "sdmc:/3ds/MonPlayer3ds/playlists/" + dest->folder;
+            std::string dstPath = destDir + "/" + fname;
+
+            if (dstPath == srcPath || destDir == srcDir) {
+                toast.set("Destino igual al origen", true);
+            } else if (fileSizeOf(dstPath) >= 0) {
+                toast.set("Ya existe en " + dest->folder, true);
+            } else {
+                bool stopCur   = isMove && wasCur;      // el archivo actual desaparece
+                bool pauseOnly = !stopCur && wasPlaying; // evitar contension de SD
+                if (audioOk) {
+                    if (stopCur)        audio.stop();
+                    else if (pauseOnly) audio.togglePause();
+                }
+                mkdir(destDir.c_str(), 0777);
+                const char* verb = isMove ? "Moviendo..." : "Copiando...";
+                long totalSz = fileSizeOf(srcPath);
+                int  lastPct = -1;
+                drawFileOpProgress(verb, fname, 0.f);   // feedback inmediato
+                bool ok = copyFile(srcPath, dstPath,
+                    [&](unsigned long long done) {
+                        if (totalSz <= 0) return;
+                        int pct = (int)((done * 100ull) /
+                                        (unsigned long long)totalSz);
+                        if (pct - lastPct >= 4) {
+                            lastPct = pct;
+                            drawFileOpProgress(verb, fname, (float)pct / 100.f);
+                        }
+                    });
+                if (ok && isMove) {
+                    favDB.updateKey(srcKey, FavoritesDB::pathToKey(dstPath));
+                    remove(srcPath.c_str());
+                    reloadActiveView();
+                }
+                if (audioOk) {
+                    if (stopCur && haveMusic && pl.current()) {
+                        audio.play(pl.current()->path);
+                        refreshCover();
+                    } else if (pauseOnly) {
+                        audio.togglePause();   // reanudar; la posicion se conserva
+                    }
+                }
+                if (!ok)         toast.set("Error: no se pudo copiar", true);
+                else if (isMove) toast.set("Movido a " + dest->folder, false);
+                else             toast.set("Copiado a " + dest->folder, false);
+            }
+        }
+
+        // Recontar el catalogo y relocalizar los indices activos (las
+        // entradas pueden moverse si una carpeta quedo vacia).
+        std::string activeId  = entryIdentity(activePlIdx);
+        std::string playingId = entryIdentity(playingPlIdx);
+        catalog.refreshCounts();
+        catalog.setFavoritesCount(favDB.count());
+        auto findEntry = [&](const std::string& id) -> int {
+            if (id.empty()) return -1;
+            for (int i = 0; i < (int)catalog.size(); ++i)
+                if (entryIdentity(i) == id) return i;
+            return -1;
+        };
+        activePlIdx  = findEntry(activeId);
+        playingPlIdx = findEntry(playingId);
+    };
+
+    // -----------------------------------------------------------------------
     // Restaurar sesion.
     //  - Siempre: cargar la vista del ultimo playlist (viewPl).
     //  - Si "guardar posicion" esta activo: ademas cargar pl, restaurar el
@@ -971,7 +1315,8 @@ int main() {
     // retroiluminacion (settings.screen_off_mode). Cualquier boton o toque
     // despierta. La retroiluminacion es el mayor consumo de la consola.
     // -----------------------------------------------------------------------
-    enum class ScrPower { On, Dim, Off, BotOff };
+    // DimBotOff = pantalla superior atenuada + inferior apagada (modo 3).
+    enum class ScrPower { On, Dim, Off, BotOff, DimBotOff };
     ScrPower scrPower        = ScrPower::On;
     int      idleFrames      = 0;
     u32      savedBrightness = 0;      // brillo del usuario antes de atenuar
@@ -989,22 +1334,39 @@ int main() {
     // 2=inferior. Pasarles el bitmask 3 no hace nada. Ademas GetBrightness
     // solo funciona en New 3DS (en Old 3DS esta stubbed), asi que el brillo
     // original puede no ser legible: en ese caso se restaura al nivel 3.
+    // Lee el brillo actual si la consola lo permite (New 3DS; en Old 3DS
+    // GetBrightness esta stubbed y queda 0 = desconocido).
+    auto saveBrightness = [&]() {
+        u32 b = 0;
+        savedBrightness =
+            (R_SUCCEEDED(GSPLCD_GetBrightness(1, &b)) && b >= 0x10 && b <= 0xAC)
+            ? b : 0;
+    };
+
+    // Restaura el brillo de la pantalla superior (y la inferior si tambien
+    // se atenuo). Sin valor guardado (Old 3DS): nivel medio del menu HOME.
+    auto restoreBrightness = [&](bool alsoBottom) {
+        if (savedBrightness >= 0x10) {
+            GSPLCD_SetBrightnessRaw(1, savedBrightness);
+            if (alsoBottom) GSPLCD_SetBrightnessRaw(2, savedBrightness);
+        } else {
+            GSPLCD_SetBrightness(1, 3);
+            if (alsoBottom) GSPLCD_SetBrightness(2, 3);
+        }
+    };
+
     auto screenWake = [&]() {
         if (scrPower == ScrPower::Off) {
             GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
         } else if (scrPower == ScrPower::BotOff) {
             GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
+        } else if (scrPower == ScrPower::DimBotOff) {
+            // Reencender la inferior y devolver el brillo a la superior
+            // (el registro de brillo de la inferior nunca se toco).
+            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
+            restoreBrightness(false);
         } else if (scrPower == ScrPower::Dim) {
-            if (savedBrightness >= 0x10) {
-                // Restauracion exacta (raw 0x10..0xAC leido al atenuar).
-                GSPLCD_SetBrightnessRaw(1, savedBrightness);
-                GSPLCD_SetBrightnessRaw(2, savedBrightness);
-            } else {
-                // Old 3DS: no se pudo leer el brillo original. Nivel medio
-                // del menu HOME (3 de 5) como mejor aproximacion.
-                GSPLCD_SetBrightness(1, 3);
-                GSPLCD_SetBrightness(2, 3);
-            }
+            restoreBrightness(true);
         }
         scrPower = ScrPower::On;
         renderPhase = -1;   // redibujar ya en la siguiente vuelta del bucle
@@ -1019,14 +1381,17 @@ int main() {
             // Apagar solo la inferior: la caratula sigue visible arriba.
             GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
             scrPower = ScrPower::BotOff;
+        } else if (screenOffMode == 3) {
+            // Superior atenuada + inferior apagada: la caratula se sigue
+            // viendo (tenue) con casi el ahorro del modo "solo inferior"
+            // mas el del brillo minimo arriba.
+            saveBrightness();
+            GSPLCD_SetBrightnessRaw(1, 0x10);
+            GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
+            scrPower = ScrPower::DimBotOff;
         } else if (scrPower == ScrPower::On) {
-            // Atenuar. Guardar el brillo actual si la consola lo permite
-            // (New 3DS; en Old 3DS GetBrightness esta stubbed y queda 0).
-            u32 b = 0;
-            savedBrightness =
-                (R_SUCCEEDED(GSPLCD_GetBrightness(1, &b)) && b >= 0x10 && b <= 0xAC)
-                ? b : 0;
             // Atenuar ambas pantallas al minimo del backlight (raw 0x10).
+            saveBrightness();
             GSPLCD_SetBrightnessRaw(1, 0x10);
             GSPLCD_SetBrightnessRaw(2, 0x10);
             scrPower = ScrPower::Dim;
@@ -1180,11 +1545,11 @@ int main() {
             continue;
         }
 
-        // ---- Pantalla inferior apagada (modo "Solo inferior") ----
-        // La superior sigue encendida y renderizando (caratula/progreso).
-        // Cualquier boton o toque (salvo L/R) reenciende la inferior y se
+        // ---- Pantalla inferior apagada ("Solo inferior" / "Tenue + inferior") ----
+        // La superior sigue encendida (normal o atenuada) y renderizando.
+        // Cualquier boton o toque (salvo L/R) reenciende/restaura y se
         // consume, porque la UI tactil esta invisible.
-        if (scrPower == ScrPower::BotOff) {
+        if (scrPower == ScrPower::BotOff || scrPower == ScrPower::DimBotOff) {
             u32 wakeKeys = (kDown | kHeld) & ~(u32)(KEY_L | KEY_R);
             if (wakeKeys) {
                 screenWake();
@@ -1271,6 +1636,9 @@ int main() {
                 audio.setGain(cur ? cur->replayGainDb : 0.f);
                 if (cur) logHistory(cur->title, cur->artist, cur->path);
                 lastGainPath = curPath;
+                // Una encolada menos pendiente al cambiar de pista (la cola
+                // vive dentro del orden de pl; esto solo apila las nuevas).
+                if (queuedPending > 0) queuedPending--;
                 // Guardar sesion al cambiar de cancion: cubre el apagado abrupto
                 // (sin pasar por START). No se guarda durante la restauracion
                 // (seek/pausa pendiente) para no sobrescribir pos_secs con 0.
@@ -1399,17 +1767,19 @@ int main() {
         }
 
         // ---- Cambio de pestana: D-pad ←/→ o toque en tab bar ----
-        if (!(kHeld & KEY_Y)) {
+        // Con el menu contextual de cancion abierto, el input es del modal.
+        bool songMenuModal = (activeTab == TAB_PLAYLISTS && tabPlaylists.menuOpen != 0);
+        if (!(kHeld & KEY_Y) && !songMenuModal) {
             if (kDown & KEY_DLEFT  && activeTab > 0) activeTab--;
             if (kDown & KEY_DRIGHT && activeTab < 2) activeTab++;
         }
-        if (tJustPressed && (int)touch.py < (int)TABBAR_H) {
+        if (tJustPressed && !songMenuModal && (int)touch.py < (int)TABBAR_H) {
             int tTab = (int)touch.px / (int)TABBAR_W;
             if (tTab >= 0 && tTab <= 2) activeTab = tTab;
         }
 
         // SELECT: abrir editor de tema rapidamente
-        if (kDown & KEY_SELECT) {
+        if ((kDown & KEY_SELECT) && !songMenuModal) {
             teInit(teState, theme);
             inThemeEditor = true;
         }
@@ -1428,6 +1798,7 @@ int main() {
                 haveMusic   = false;
                 coverForPath = "";
                 currentCover.free();
+                queuedPending = 0;
             }
             if (res.prevTrack && haveMusic) {
                 const Track* t = pl.prev();
@@ -1444,6 +1815,8 @@ int main() {
                 pl.setShuffle(shuffle);
                 viewPl.setShuffle(shuffle);
                 songLikedCacheDirty = true;
+                queuedPending = 0;            // el nuevo orden invalida la cola
+                tabPlaylists.sortMode = 0;    // shuffle sustituye al orden [AZ]
             }
             if (res.cycleRepeat) {
                 auto r = pl.repeat();
@@ -1490,13 +1863,15 @@ int main() {
 
             TabPlaylistsResult res = uiTabPlaylistsUpdate(
                 tabPlaylists, kDown, kHeld, touch, tJustPressed, tJustReleased, touchActive,
-                (int)viewPl.size(), (int)catalog.size(), curSongRow);
+                (int)viewPl.size(), catalog, curSongRow);
 
             if (res.openCatalogEntry && res.catalogIdx >= 0) {
                 openPlaylist((size_t)res.catalogIdx);
                 tabPlaylists.songScrollF = 0.f;
                 tabPlaylists.songCursor  = 0;
                 tabPlaylists.subView     = 0;
+                tabPlaylists.sortMode    = 0;   // la lista nueva llega sin ordenar
+                tabPlaylists.menuOpen    = 0;
                 // Descartar la busqueda: sus indices apuntaban al playlist anterior
                 tabPlaylists.searchOpen = false;
                 tabPlaylists.searchResults.clear();
@@ -1505,6 +1880,19 @@ int main() {
             if (res.playSong) {
                 playFromView(res.songOrderIdx);
             }
+            if (res.queueSong && res.queueSongIdx >= 0) {
+                queueSongNext(res.queueSongIdx);
+            }
+            if (res.cycleSort) {
+                tabPlaylists.sortMode = (tabPlaylists.sortMode + 1) % 4;
+                applySort(tabPlaylists.sortMode);
+            }
+            if (res.deleteSong && res.fileOpSongIdx >= 0)
+                doSongFileOp(res.fileOpSongIdx, -1, 2);
+            if (res.copySong && res.fileOpSongIdx >= 0)
+                doSongFileOp(res.fileOpSongIdx, res.fileOpDestIdx, 0);
+            if (res.moveSong && res.fileOpSongIdx >= 0)
+                doSongFileOp(res.fileOpSongIdx, res.fileOpDestIdx, 1);
             if (res.jumpToCurrent && haveMusic && pl.current()) {
                 // Volver al playlist en reproduccion si se esta viendo otro
                 if (activePlIdx != playingPlIdx && playingPlIdx >= 0) {
@@ -1790,9 +2178,10 @@ int main() {
         }
 
         // ---- Pantalla inferior ----
-        // Con el backlight inferior apagado (modo "Solo inferior") no se
-        // dibuja nada en ella: nadie la ve y la GPU trabaja la mitad.
-        if (scrPower != ScrPower::BotOff) {
+        // Con el backlight inferior apagado ("Solo inferior" o "Tenue +
+        // inferior") no se dibuja nada en ella: nadie la ve y la GPU
+        // trabaja la mitad.
+        if (scrPower != ScrPower::BotOff && scrPower != ScrPower::DimBotOff) {
         C2D_TargetClear(bot, theme.getColor("color.bg_bottom", Color(26,26,38)).abgr());
         C2D_SceneBegin(bot);
 

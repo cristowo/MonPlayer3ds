@@ -53,7 +53,7 @@ static const Item kItems[] = {
     { ItemKind::Toggle,   ItemId::SavePos,  "Guardar posicion",     "Reanuda la cancion donde se dejo al salir" },
     { ItemKind::Section,  ItemId::None,     "Energia",              nullptr },
     { ItemKind::Cycle,    ItemId::ScrTime,  "Apagar pantalla",      "Tiempo de inactividad antes de ahorrar" },
-    { ItemKind::Cycle,    ItemId::ScrMode,  "Modo de ahorro",       "Atenuar, apagar todo o solo la pantalla inferior" },
+    { ItemKind::Cycle,    ItemId::ScrMode,  "Modo de ahorro",       "Atenuar y/o apagar cada pantalla al agotar el tiempo" },
     { ItemKind::Toggle,   ItemId::Wifi,     "Apagar WiFi",          "Desactiva la radio WiFi al iniciar la app" },
     { ItemKind::Toggle,   ItemId::Speedup,  "Modo rapido New 3DS",  "804 MHz: mas fluido pero mas consumo" },
     { ItemKind::Cycle,    ItemId::Fps,      "FPS de la interfaz",   "Mas fps = mas fluido pero mas consumo" },
@@ -102,8 +102,9 @@ static int cycleOpt(const int* opts, int n, int cur) {
 static const int kScrTimeouts[] = {0, 10, 30, 60, 120, 300};
 static const int kNScrTimeouts  = (int)(sizeof(kScrTimeouts)/sizeof(kScrTimeouts[0]));
 
-// Valores que cicla "Modo de ahorro" (0=atenuar 1=apagar 2=solo inferior)
-static const int kScrModes[] = {0, 1, 2};
+// Valores que cicla "Modo de ahorro"
+// (0=atenuar 1=apagar 2=solo inferior 3=superior tenue + inferior apagada)
+static const int kScrModes[] = {0, 1, 2, 3};
 static const int kNScrModes  = (int)(sizeof(kScrModes)/sizeof(kScrModes[0]));
 
 // Valores que cicla "FPS de la interfaz" (divisores exactos de 60Hz)
@@ -142,6 +143,7 @@ static const char* scrModeLabel(int m) {
     case 0: return "Atenuar";
     case 1: return "Apagar";
     case 2: return "Solo inferior";
+    case 3: return "Tenue + inferior";
     }
     return "Apagar";
 }

@@ -181,11 +181,13 @@ static bool copyFile(const std::string& src, const std::string& dst) {
     if (!fi) return false;
     FILE* fo = fopen(dst.c_str(), "wb");
     if (!fo) { fclose(fi); return false; }
-    char buf[65536];   // 64KB: reduce llamadas a fread/fwrite en SD FAT
+    // 64KB en HEAP: el stack del hilo principal de un 3DSX es de solo 32KB,
+    // asi que un buffer local de 64KB lo desbordaba y colgaba la consola.
+    std::vector<char> buf(65536);
     size_t n; bool ok = true;
     unsigned long long written = 0;
-    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
-        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
+    while ((n = fread(buf.data(), 1, buf.size(), fi)) > 0) {
+        if (fwrite(buf.data(), 1, n, fo) != n) { ok = false; break; }
         written += n;
     }
     if (fflush(fo) != 0) ok = false;   // fuerza el volcado del buffer a la SD

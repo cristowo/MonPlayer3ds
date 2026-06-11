@@ -27,12 +27,14 @@ Ambas viven en su propia carpeta dentro del repo y comparten el mismo motor de a
 | Ecualizador | Ciclar con `Y + A` | Selector visual en Ajustes |
 | Selector de playlists | Pantalla aparte (grid en pantalla superior) | Sub-vista "catálogo" dentro de la pestaña Playlists |
 | Renombrar playlist | — | `X` en el catálogo |
-| Copiar / mover / eliminar canción | Menú `X` (modal) | — (no incluido en v2) |
+| Copiar / mover / eliminar canción | Menú `X` (modal) | Menú contextual (mantener pulsada una canción) |
+| Cola de reproducción ("a continuación") | — | `X` sobre una canción, o desde el menú contextual |
+| Ordenar la lista | — | Botón `AZ`: Original / Título / Artista / Duración |
 | Temporizador de apagado | — | Botón en la pestaña Actual |
 | Guardar posición dentro de la canción | — | Opción en Ajustes |
 | Reanudar al conectar auriculares | — | Opción en Ajustes |
 | Ahorro de batería (tapa cerrada) | Pausa/reproduce según auriculares | + sleep real y clock reducido |
-| Ahorro de batería (tapa abierta) | — | Timeout de pantalla: atenuar / apagar / solo inferior |
+| Ahorro de batería (tapa abierta) | — | Timeout de pantalla: atenuar / apagar / solo inferior / tenue + inferior |
 | FPS de la interfaz | 60 fijos | Configurable: 15 / 20 / 30 / 60 |
 | Apagar WiFi al iniciar | — | Opción en Ajustes |
 | Modo rápido New 3DS (804 MHz) | Siempre activo | Conmutable en Ajustes |
@@ -157,6 +159,7 @@ Tras el tiempo configurado sin tocar nada (10 s – 5 min, o Nunca), se aplica e
 | **Atenuar** | Baja ambas pantallas al brillo mínimo del backlight. Al despertar restaura el brillo exacto (New 3DS) o el nivel 3 del menú HOME (Old 3DS, donde el brillo no es legible). |
 | **Apagar** | Apaga la retroiluminación de ambas pantallas y entra en el mismo régimen de bajo consumo que la tapa cerrada (sin render, clock bajo, hilos de SD aparcados). La música sigue. |
 | **Solo inferior** | Apaga solo la pantalla táctil; arriba se sigue viendo carátula y progreso. La GPU deja de dibujar la pantalla apagada. |
+| **Tenue + inferior** | Combinación de los dos anteriores: la superior se atenúa al mínimo (la carátula se sigue viendo) y la táctil se apaga del todo. El segundo modo que más ahorra, sin quedarte a oscuras. |
 
 Comportamiento al despertar: cualquier botón o toque reenciende la pantalla y **se consume** (no ejecuta acciones sobre la UI invisible). `L`/`R` son controles "a ciegas": cambian de canción sin encender la pantalla. `START` con pantalla apagada despierta en vez de salir. Abrir la tapa siempre despierta. El temporizador de apagado sigue contando en todos los modos.
 
@@ -343,17 +346,24 @@ Dos sub-vistas que se alternan.
 
 ```
 ┌──────────────────────────────────────────┐  y=24
-│ [···]  Nombre playlist          [🔍] [>|] │  ← header
+│ [···]  Nombre playlist     [AZ] [🔍] [>|] │  ← header
 │ ▶  1  Nombre cancion             3:21    │
 │    2  Otra cancion               4:05    │  ← lista scroll
 │                                   [ ▐ ]  │  ← scrollbar
 └──────────────────────────────────────────┘  y=240
 ```
 
-- `[···]` abre el catálogo de playlists (sub-vista B); `[🔍]` busca dentro del playlist; `[>|]` centra la canción que suena.
+- `[···]` abre el catálogo de playlists (sub-vista B); `[AZ]` cicla el orden de la lista; `[🔍]` busca dentro del playlist; `[>|]` centra la canción que suena.
 - Canción activa: fondo resaltado + icono ▶. Canciones en favoritos: barra rosa vertical a la izquierda.
-- Tocar o `A` en una canción → reproduce. `Y` → marca/desmarca esa canción como favorita.
+- Tocar o `A` en una canción → reproduce. `Y` → marca/desmarca esa canción como favorita. `X` → la encola para reproducirse a continuación.
+- **Mantener pulsada una canción** (~0,5 s) abre su menú contextual: Reproducir a continuación / Copiar a otro playlist / Mover a otro playlist / Eliminar de la SD (con confirmación) / Cancelar.
 - Si se navega a un playlist distinto al que suena, solo cambia la vista; el audio no se interrumpe hasta que se toca una canción.
+
+**Cola de reproducción**: `X` (o la primera opción del menú) inserta la canción justo después de la actual en el orden de reproducción; varias seguidas se apilan en el orden en que se encolan. La lista visible no se reordena. Solo funciona sobre el playlist en reproducción.
+
+**Ordenar** (`[AZ]`): cicla Original → Título → Artista → Duración. Si el playlist visible es el que suena, el orden de reproducción también cambia (la canción actual sigue sonando). Ordenar desactiva el shuffle, y activar shuffle vuelve a "Original".
+
+**Copiar / Mover / Eliminar**: la copia se verifica por tamaño antes de dar por buena (al mover, el origen solo se borra si el destino quedó bien escrito). Los favoritos siguen a la canción al moverla y se limpian al eliminarla. Si la canción afectada es la que suena, se detiene y se reanuda con la siguiente; durante una copia la música solo se pausa un momento y continúa donde estaba.
 
 **Buscador** (`[🔍]`): abre el teclado del sistema y filtra la lista para mostrar **solo las coincidencias** (título, artista, álbum y nombre de archivo, sin distinguir mayúsculas). El encabezado muestra la búsqueda y el número de resultados; cada canción conserva su número original en el playlist. Dentro de los resultados funciona todo igual (tocar/`A` reproduce, `Y` favorito, scroll). Para salir: `B`, tocar de nuevo `[🔍]`, o `[···]`. Al cambiar de playlist la búsqueda se descarta.
 
@@ -372,7 +382,7 @@ Dos sub-vistas que se alternan.
 ### Pestaña "Ajustes"
 
 - **Reproducción**: mostrar nombre de archivo en vez de tag, reanudar al conectar auriculares, guardar posición de reproducción.
-- **Energía**: timeout de pantalla (Nunca / 10 s / 30 s / 1 min / 2 min / 5 min), modo de ahorro (Atenuar / Apagar / Solo inferior), apagar WiFi al iniciar, modo rápido New 3DS (804 MHz) y FPS de la interfaz (15 / 20 / 30 / 60).
+- **Energía**: timeout de pantalla (Nunca / 10 s / 30 s / 1 min / 2 min / 5 min), modo de ahorro (Atenuar / Apagar / Solo inferior / Tenue + inferior), apagar WiFi al iniciar, modo rápido New 3DS (804 MHz) y FPS de la interfaz (15 / 20 / 30 / 60).
 - **Ecualizador**: selector visual de presets (reemplaza el `Y+A` de v1).
 - **Apariencia**: carátula pixelada (No / Suave 60 px / Media 45 px / Retro 30 px) y abrir el editor de tema.
 - **Atajos** y **Acerca de**: referencia rápida e info de la app.
@@ -385,7 +395,7 @@ Todos los cambios se aplican al instante (sin reiniciar) y se guardan en `theme.
 | `settings.resume_on_headphone` | Reanudar audio al conectar auriculares |
 | `settings.save_playback_pos` | Guardar y restaurar la posición dentro de la canción |
 | `settings.screen_timeout` | Segundos de inactividad antes del ahorro de pantalla (0 = nunca) |
-| `settings.screen_off_mode` | 0 = atenuar · 1 = apagar ambas · 2 = apagar solo la inferior |
+| `settings.screen_off_mode` | 0 = atenuar · 1 = apagar ambas · 2 = apagar solo la inferior · 3 = superior tenue + inferior apagada |
 | `settings.wifi_off` | Desactivar la radio WiFi al iniciar la app |
 | `settings.speedup` | Modo rápido de New 3DS (804 MHz + L2) con la tapa abierta |
 | `settings.fps` | FPS de la interfaz: 15, 20, 30 o 60 |
@@ -400,8 +410,8 @@ Los valores fuera de rango (p. ej. un `theme.cfg` editado a mano) se corrigen au
 | `L` | Pista anterior (incluso con la tapa cerrada o la pantalla apagada, sin encenderla) |
 | `R` | Pista siguiente (incluso con la tapa cerrada o la pantalla apagada, sin encenderla) |
 | `A` | Pestaña Actual: Play/Pausa · Listas: seleccionar/reproducir/abrir |
-| `B` | Volver de sub-vista (catálogo ↔ canciones) · cerrar la búsqueda |
-| `X` | Catálogo de playlists: renombrar el seleccionado |
+| `B` | Volver de sub-vista (catálogo ↔ canciones) · cerrar la búsqueda · cerrar el menú de canción |
+| `X` | Lista de canciones: encolar "a continuación" · Catálogo: renombrar el seleccionado |
 | `Y` | Marcar/desmarcar favorito (canción actual en Actual, o canción seleccionada en la lista) |
 | `D-pad ←/→` | Cambiar pestaña activa |
 | `D-pad ↑/↓` | Navegar la lista de la pestaña activa |
@@ -419,5 +429,6 @@ Con la pantalla apagada por el timeout de Energía, cualquier botón o toque (sa
 | Arrastrar seek bar | Buscar posición en la canción |
 | Tap en Temporizador / Favorito | Ciclar apagado automático / marcar favorito |
 | Tap o arrastrar listas | Reproducir/abrir, o scroll con inercia |
+| Mantener pulsada una canción (~0,5 s) | Abrir el menú contextual (cola / copiar / mover / eliminar) |
 | Tap en scrollbar | Salto instantáneo |
-| `[···]` / `[🔍]` / `[>|]` (header) | Catálogo / buscar (toggle: abre o cierra la búsqueda) / centrar canción actual |
+| `[···]` / `[AZ]` / `[🔍]` / `[>|]` (header) | Catálogo / ciclar orden / buscar (toggle) / centrar canción actual |

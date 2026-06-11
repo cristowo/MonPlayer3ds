@@ -30,7 +30,8 @@ struct AppSettings {
     // Energia
     int  screenTimeoutSec   = 60;     // settings.screen_timeout (0 = nunca)
     int  screenOffMode      = 1;      // settings.screen_off_mode:
-                                      //   0=atenuar, 1=apagar ambas, 2=apagar solo inferior
+                                      //   0=atenuar, 1=apagar ambas, 2=apagar solo inferior,
+                                      //   3=superior atenuada + inferior apagada
     bool wifiOff            = true;   // settings.wifi_off (apagar WiFi al iniciar)
     bool speedupEnabled     = true;   // settings.speedup (New 3DS 804MHz)
     int  renderFps          = 15;     // settings.fps (15/20/30/60)

@@ -29,41 +29,52 @@ enum class ItemKind {
     Shortcut,  // fila de atajo: [combo] [descripcion]
 };
 
+// Identificador semantico de cada item interactivo. El update y el draw
+// comparan contra esto en lugar de contra posiciones del array contadas a
+// mano, asi que insertar/quitar items no puede descolocar los handlers.
+enum class ItemId {
+    None,      // secciones, atajos, info
+    ShowFn, Resume, SavePos,
+    ScrTime, ScrMode, Wifi, Speedup, Fps,
+    EqPreset, PixelCov, ThemeEd,
+};
+
 struct Item {
     ItemKind    kind;
+    ItemId      id;
     const char* label;
     const char* detail;  // texto secundario o descripcion del atajo
 };
 
 static const Item kItems[] = {
-    { ItemKind::Section,  "Reproduccion",         nullptr },
-    { ItemKind::Toggle,   "Nombre de archivo",    "Muestra el nombre del archivo en lugar del tag ID3" },
-    { ItemKind::Toggle,   "Reanudar con auriculares", "Reanuda al conectar auriculares" },
-    { ItemKind::Toggle,   "Guardar posicion",     "Reanuda la cancion donde se dejo al salir" },
-    { ItemKind::Section,  "Energia",              nullptr },
-    { ItemKind::Cycle,    "Apagar pantalla",      "Tiempo de inactividad antes de ahorrar" },
-    { ItemKind::Cycle,    "Modo de ahorro",       "Atenuar, apagar todo o solo la pantalla inferior" },
-    { ItemKind::Toggle,   "Apagar WiFi",          "Desactiva la radio WiFi al iniciar la app" },
-    { ItemKind::Toggle,   "Modo rapido New 3DS",  "804 MHz: mas fluido pero mas consumo" },
-    { ItemKind::Cycle,    "FPS de la interfaz",   "Mas fps = mas fluido pero mas consumo" },
-    { ItemKind::Section,  "Ecualizador",          nullptr },
-    { ItemKind::EqPreset, "Preset EQ",            nullptr },
-    { ItemKind::Section,  "Apariencia",           nullptr },
-    { ItemKind::Cycle,    "Caratula pixelada",    "Reduce la caratula y la escala sin suavizado" },
-    { ItemKind::Action,   "Editor de tema",       "Personaliza colores y tama\xc3\xb1os" },
-    { ItemKind::Section,  "Atajos de teclado",    nullptr },
-    { ItemKind::Shortcut, "L / R",                "Anterior / Siguiente" },
-    { ItemKind::Shortcut, "A",                    "Play / Pausa" },
-    { ItemKind::Shortcut, "B",                    "Volver / Salir sub-vista" },
-    { ItemKind::Shortcut, "X",                    "Toggle favorito" },
-    { ItemKind::Shortcut, "D-pad < >",  "Cambiar pestana" },
-    { ItemKind::Shortcut, "D-pad ^ v",  "Navegar lista" },
-    { ItemKind::Shortcut, "START",                "Salir de la app" },
-    { ItemKind::Shortcut, "SELECT",               "Abrir editor de tema" },
-    { ItemKind::Section,  "Acerca de",            nullptr },
-    { ItemKind::Info,     "MonPlayer3DS v2",       "citro2d / devkitARM" },
-    { ItemKind::Info,     "Formatos",              "MP3  OGG  OPUS  FLAC  WAV" },
-    { ItemKind::Info,     "Playlists",             "sdmc:/3ds/MonPlayer3ds/playlists/" },
+    { ItemKind::Section,  ItemId::None,     "Reproduccion",         nullptr },
+    { ItemKind::Toggle,   ItemId::ShowFn,   "Nombre de archivo",    "Muestra el nombre del archivo en lugar del tag ID3" },
+    { ItemKind::Toggle,   ItemId::Resume,   "Reanudar con auriculares", "Reanuda al conectar auriculares" },
+    { ItemKind::Toggle,   ItemId::SavePos,  "Guardar posicion",     "Reanuda la cancion donde se dejo al salir" },
+    { ItemKind::Section,  ItemId::None,     "Energia",              nullptr },
+    { ItemKind::Cycle,    ItemId::ScrTime,  "Apagar pantalla",      "Tiempo de inactividad antes de ahorrar" },
+    { ItemKind::Cycle,    ItemId::ScrMode,  "Modo de ahorro",       "Atenuar, apagar todo o solo la pantalla inferior" },
+    { ItemKind::Toggle,   ItemId::Wifi,     "Apagar WiFi",          "Desactiva la radio WiFi al iniciar la app" },
+    { ItemKind::Toggle,   ItemId::Speedup,  "Modo rapido New 3DS",  "804 MHz: mas fluido pero mas consumo" },
+    { ItemKind::Cycle,    ItemId::Fps,      "FPS de la interfaz",   "Mas fps = mas fluido pero mas consumo" },
+    { ItemKind::Section,  ItemId::None,     "Ecualizador",          nullptr },
+    { ItemKind::EqPreset, ItemId::EqPreset, "Preset EQ",            nullptr },
+    { ItemKind::Section,  ItemId::None,     "Apariencia",           nullptr },
+    { ItemKind::Cycle,    ItemId::PixelCov, "Caratula pixelada",    "Reduce la caratula y la escala sin suavizado" },
+    { ItemKind::Action,   ItemId::ThemeEd,  "Editor de tema",       "Personaliza colores y tama\xc3\xb1os" },
+    { ItemKind::Section,  ItemId::None,     "Atajos de teclado",    nullptr },
+    { ItemKind::Shortcut, ItemId::None,     "L / R",                "Anterior / Siguiente" },
+    { ItemKind::Shortcut, ItemId::None,     "A",                    "Play / Pausa" },
+    { ItemKind::Shortcut, ItemId::None,     "B",                    "Volver / Salir sub-vista" },
+    { ItemKind::Shortcut, ItemId::None,     "X",                    "Toggle favorito" },
+    { ItemKind::Shortcut, ItemId::None,     "D-pad < >",  "Cambiar pestana" },
+    { ItemKind::Shortcut, ItemId::None,     "D-pad ^ v",  "Navegar lista" },
+    { ItemKind::Shortcut, ItemId::None,     "START",                "Salir de la app" },
+    { ItemKind::Shortcut, ItemId::None,     "SELECT",               "Abrir editor de tema" },
+    { ItemKind::Section,  ItemId::None,     "Acerca de",            nullptr },
+    { ItemKind::Info,     ItemId::None,     "MonPlayer3DS v2",       "citro2d / devkitARM" },
+    { ItemKind::Info,     ItemId::None,     "Formatos",              "MP3  OGG  OPUS  FLAC  WAV" },
+    { ItemKind::Info,     ItemId::None,     "Playlists",             "sdmc:/3ds/MonPlayer3ds/playlists/" },
 };
 static const int kNItems = (int)(sizeof(kItems) / sizeof(kItems[0]));
 
@@ -79,24 +90,21 @@ static float totalListH() {
     return h;
 }
 
-static const int ITEM_IDX_SHOWFN   = 1;
-static const int ITEM_IDX_RESUME   = 2;
-static const int ITEM_IDX_SAVEPOS  = 3;
-// seccion "Energia" = 4
-static const int ITEM_IDX_SCRTIME  = 5;
-static const int ITEM_IDX_SCRMODE  = 6;
-static const int ITEM_IDX_WIFI     = 7;
-static const int ITEM_IDX_SPEEDUP  = 8;
-static const int ITEM_IDX_FPS      = 9;
-// seccion "Ecualizador" = 10
-static const int ITEM_IDX_EQPRESET = 11;
-// seccion "Apariencia" = 12
-static const int ITEM_IDX_PIXELCOV = 13;
-static const int ITEM_IDX_THEME    = 14;
+// Devuelve el siguiente valor de una lista ciclica de opciones.
+// Si el valor actual no esta en la lista, devuelve la primera opcion.
+static int cycleOpt(const int* opts, int n, int cur) {
+    for (int k = 0; k < n; ++k)
+        if (opts[k] == cur) return opts[(k + 1) % n];
+    return opts[0];
+}
 
 // Valores que cicla "Apagar pantalla" (segundos; 0 = nunca)
 static const int kScrTimeouts[] = {0, 10, 30, 60, 120, 300};
 static const int kNScrTimeouts  = (int)(sizeof(kScrTimeouts)/sizeof(kScrTimeouts[0]));
+
+// Valores que cicla "Modo de ahorro" (0=atenuar 1=apagar 2=solo inferior)
+static const int kScrModes[] = {0, 1, 2};
+static const int kNScrModes  = (int)(sizeof(kScrModes)/sizeof(kScrModes[0]));
 
 // Valores que cicla "FPS de la interfaz" (divisores exactos de 60Hz)
 static const int kFpsOpts[]  = {15, 20, 30, 60};
@@ -231,46 +239,44 @@ TabSettingsResult uiTabSettingsUpdate(TabSettingsState&   st,
             float h = itemHeight(kItems[i]);
             float screenY = LIST_Y0 + acc - st.scrollF;
             if ((float)tapY >= screenY && (float)tapY < screenY + h) {
-                if (i == ITEM_IDX_SHOWFN) {
+                switch (kItems[i].id) {
+                case ItemId::ShowFn:
                     r.newSettings.showFilename = !cur.showFilename;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_RESUME) {
+                    r.settingsChanged = true; break;
+                case ItemId::Resume:
                     r.newSettings.resumeOnHeadphone = !cur.resumeOnHeadphone;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_SAVEPOS) {
+                    r.settingsChanged = true; break;
+                case ItemId::SavePos:
                     r.newSettings.savePlaybackPos = !cur.savePlaybackPos;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_SCRTIME) {
-                    int idx = 0;
-                    for (int k = 0; k < kNScrTimeouts; ++k)
-                        if (kScrTimeouts[k] == cur.screenTimeoutSec) { idx = k; break; }
-                    r.newSettings.screenTimeoutSec = kScrTimeouts[(idx + 1) % kNScrTimeouts];
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_SCRMODE) {
-                    r.newSettings.screenOffMode = (cur.screenOffMode + 1) % 3;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_WIFI) {
+                    r.settingsChanged = true; break;
+                case ItemId::ScrTime:
+                    r.newSettings.screenTimeoutSec =
+                        cycleOpt(kScrTimeouts, kNScrTimeouts, cur.screenTimeoutSec);
+                    r.settingsChanged = true; break;
+                case ItemId::ScrMode:
+                    r.newSettings.screenOffMode =
+                        cycleOpt(kScrModes, kNScrModes, cur.screenOffMode);
+                    r.settingsChanged = true; break;
+                case ItemId::Wifi:
                     r.newSettings.wifiOff = !cur.wifiOff;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_SPEEDUP) {
+                    r.settingsChanged = true; break;
+                case ItemId::Speedup:
                     r.newSettings.speedupEnabled = !cur.speedupEnabled;
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_FPS) {
-                    int idx = 0;
-                    for (int k = 0; k < kNFpsOpts; ++k)
-                        if (kFpsOpts[k] == cur.renderFps) { idx = k; break; }
-                    r.newSettings.renderFps = kFpsOpts[(idx + 1) % kNFpsOpts];
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_PIXELCOV) {
-                    int idx = 0;
-                    for (int k = 0; k < kNPixelCovOpts; ++k)
-                        if (kPixelCovOpts[k] == cur.pixelCover) { idx = k; break; }
-                    r.newSettings.pixelCover = kPixelCovOpts[(idx + 1) % kNPixelCovOpts];
-                    r.settingsChanged = true;
-                } else if (i == ITEM_IDX_EQPRESET) {
-                    r.cycleEq = true;
-                } else if (i == ITEM_IDX_THEME) {
-                    r.openThemeEditor = true;
+                    r.settingsChanged = true; break;
+                case ItemId::Fps:
+                    r.newSettings.renderFps =
+                        cycleOpt(kFpsOpts, kNFpsOpts, cur.renderFps);
+                    r.settingsChanged = true; break;
+                case ItemId::PixelCov:
+                    r.newSettings.pixelCover =
+                        cycleOpt(kPixelCovOpts, kNPixelCovOpts, cur.pixelCover);
+                    r.settingsChanged = true; break;
+                case ItemId::EqPreset:
+                    r.cycleEq = true; break;
+                case ItemId::ThemeEd:
+                    r.openThemeEditor = true; break;
+                case ItemId::None:
+                    break;
                 }
                 break;
             }
@@ -312,12 +318,15 @@ void uiTabSettingsDraw(C2D_TextBuf             buf,
                                300.f, 0.38f, col.accent, 0.3f);
         }
         else if (it.kind == ItemKind::Toggle) {
-            bool val = (i == ITEM_IDX_SHOWFN)  ? settings.showFilename
-                     : (i == ITEM_IDX_RESUME)   ? settings.resumeOnHeadphone
-                     : (i == ITEM_IDX_SAVEPOS)  ? settings.savePlaybackPos
-                     : (i == ITEM_IDX_WIFI)     ? settings.wifiOff
-                     : (i == ITEM_IDX_SPEEDUP)  ? settings.speedupEnabled
-                     : false;
+            bool val = false;
+            switch (it.id) {
+            case ItemId::ShowFn:  val = settings.showFilename;      break;
+            case ItemId::Resume:  val = settings.resumeOnHeadphone; break;
+            case ItemId::SavePos: val = settings.savePlaybackPos;   break;
+            case ItemId::Wifi:    val = settings.wifiOff;           break;
+            case ItemId::Speedup: val = settings.speedupEnabled;    break;
+            default: break;
+            }
 
             C2D_DrawRectSolid(0, screenY + h - 1.f, 0.25f, 320.f, 1.f, col.sep);
             uiDrawTextEllipsis(buf, it.label, 8.f, screenY + 5.f,
@@ -340,13 +349,14 @@ void uiTabSettingsDraw(C2D_TextBuf             buf,
             C2D_DrawRectSolid(0, screenY + h - 1.f, 0.25f, 320.f, 1.f, col.sep);
             uiDrawTextEllipsis(buf, it.label, 8.f, screenY + 5.f,
                                140.f, 0.42f, col.text, 0.4f);
-            const char* v = (i == ITEM_IDX_SCRTIME)
-                            ? timeoutLabel(settings.screenTimeoutSec)
-                          : (i == ITEM_IDX_FPS)
-                            ? fpsLabel(settings.renderFps)
-                          : (i == ITEM_IDX_PIXELCOV)
-                            ? pixelCovLabel(settings.pixelCover)
-                            : scrModeLabel(settings.screenOffMode);
+            const char* v = "?";
+            switch (it.id) {
+            case ItemId::ScrTime:  v = timeoutLabel(settings.screenTimeoutSec); break;
+            case ItemId::ScrMode:  v = scrModeLabel(settings.screenOffMode);    break;
+            case ItemId::Fps:      v = fpsLabel(settings.renderFps);            break;
+            case ItemId::PixelCov: v = pixelCovLabel(settings.pixelCover);      break;
+            default: break;
+            }
             uiDrawTextEllipsis(buf, v, 155.f, screenY + 5.f,
                                120.f, 0.42f, col.accent, 0.4f);
             // Triangulo "clickable" procedural (la fuente no tiene flechas)

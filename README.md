@@ -32,7 +32,12 @@ Ambas viven en su propia carpeta dentro del repo y comparten el mismo motor de a
 | Guardar posición dentro de la canción | — | Opción en Ajustes |
 | Reanudar al conectar auriculares | — | Opción en Ajustes |
 | Ahorro de batería (tapa cerrada) | Pausa/reproduce según auriculares | + sleep real y clock reducido |
-| Buscador de canciones | ✅ (lupa) | ✅ (lupa) |
+| Ahorro de batería (tapa abierta) | — | Timeout de pantalla: atenuar / apagar / solo inferior |
+| FPS de la interfaz | 60 fijos | Configurable: 15 / 20 / 30 / 60 |
+| Apagar WiFi al iniciar | — | Opción en Ajustes |
+| Modo rápido New 3DS (804 MHz) | Siempre activo | Conmutable en Ajustes |
+| Carátula pixelada (pixel art) | — | Opción en Ajustes (3 niveles) |
+| Buscador de canciones | ✅ (lupa) | ✅ (lupa, con vista de resultados filtrada) |
 | Editor de tema | ✅ (`SELECT`) | ✅ (`SELECT` o pestaña Ajustes) |
 
 Las secciones **"Común a ambas versiones"** aplican a las dos. Después hay una sección por versión con sus pantallas y controles propios.
@@ -118,8 +123,12 @@ El motor de reproducción y los sistemas de datos son los mismos en ambas versio
 | Caché de metadatos (`.metacache`) | ✅ | ✅ | Por carpeta: mtime + título + artista + álbum + duración + ReplayGain por track. Si todo está en caché, no se vuelve a tocar la SD. Se invalida si un archivo cambia o desaparece. |
 | Sesión persistente (`session.txt`) | ✅ | ✅ | Al salir guarda playlist activo, posición en la lista y orden de shuffle. |
 | Restaurar posición dentro de la canción | — | ✅ | Solo v2, como opción en Ajustes (`save_playback_pos`): reanuda el segundo exacto de la última canción. |
-| Historial (`history.txt`) | ✅ | ✅ | Cada canción que empieza a sonar se registra (título, artista, ruta). Últimas 50 entradas. |
+| Historial (`history.txt`) | ✅ | ✅ | Cada canción que empieza a sonar se registra (título, artista, ruta). Últimas 50 entradas. En v2 se mantiene en memoria y se vuelca a la SD cada 5 pistas y al salir (menos escrituras = menos batería). |
 | Sleep real + clock reducido (tapa cerrada) | — | ✅ | Solo v2 — ver [Comportamiento con tapa y auriculares](#comportamiento-con-tapa-y-auriculares). |
+| Timeout de pantalla (tapa abierta) | — | ✅ | Tras N segundos sin tocar nada: atenuar el brillo, apagar ambas pantallas o solo la inferior. Configurable en Ajustes → Energía. |
+| Render a fps configurables | — | ✅ | La interfaz se dibuja a 15/20/30/60 fps; la lógica y el input siguen a 60 Hz, así que el táctil responde igual. Menos fps = menos GPU = más batería. |
+| Apagar WiFi | — | ✅ | Desactiva la radio WiFi al iniciar (mismo interruptor que el menú HOME; persiste al salir). |
+| Carátula pixelada | — | ✅ | Reduce la carátula a una rejilla de 60/45/30 px (box filter) y la escala en GPU con nearest-neighbor: pixel art nítido, sin coste extra. |
 
 ## Comportamiento con tapa y auriculares
 
@@ -138,6 +147,18 @@ La lógica base es la misma; v2 añade ahorro de batería y reanudación configu
 - **Sleep real con la tapa cerrada**: si nada suena y no hay auriculares, la consola entra en suspensión de hardware real en vez de seguir girando el bucle. Con auriculares sonando no se suspende, para no cortar la música.
 - **Clock reducido con la tapa cerrada**: en New 3DS se baja a velocidad estándar en lugar de mantener el modo 804 MHz/L2.
 - **Compromiso**: mientras la consola duerme de verdad (sin auriculares), conectar auriculares no la despierta hasta abrir la tapa.
+
+**Timeout de pantalla con la tapa abierta** (v2, Ajustes → Energía):
+
+Tras el tiempo configurado sin tocar nada (10 s – 5 min, o Nunca), se aplica el modo de ahorro elegido:
+
+| Modo | Qué hace |
+|------|----------|
+| **Atenuar** | Baja ambas pantallas al brillo mínimo del backlight. Al despertar restaura el brillo exacto (New 3DS) o el nivel 3 del menú HOME (Old 3DS, donde el brillo no es legible). |
+| **Apagar** | Apaga la retroiluminación de ambas pantallas y entra en el mismo régimen de bajo consumo que la tapa cerrada (sin render, clock bajo, hilos de SD aparcados). La música sigue. |
+| **Solo inferior** | Apaga solo la pantalla táctil; arriba se sigue viendo carátula y progreso. La GPU deja de dibujar la pantalla apagada. |
+
+Comportamiento al despertar: cualquier botón o toque reenciende la pantalla y **se consume** (no ejecuta acciones sobre la UI invisible). `L`/`R` son controles "a ciegas": cambian de canción sin encender la pantalla. `START` con pantalla apagada despierta en vez de salir. Abrir la tapa siempre despierta. El temporizador de apagado sigue contando en todos los modos.
 
 ## Editor de tema
 
@@ -334,6 +355,8 @@ Dos sub-vistas que se alternan.
 - Tocar o `A` en una canción → reproduce. `Y` → marca/desmarca esa canción como favorita.
 - Si se navega a un playlist distinto al que suena, solo cambia la vista; el audio no se interrumpe hasta que se toca una canción.
 
+**Buscador** (`[🔍]`): abre el teclado del sistema y filtra la lista para mostrar **solo las coincidencias** (título, artista, álbum y nombre de archivo, sin distinguir mayúsculas). El encabezado muestra la búsqueda y el número de resultados; cada canción conserva su número original en el playlist. Dentro de los resultados funciona todo igual (tocar/`A` reproduce, `Y` favorito, scroll). Para salir: `B`, tocar de nuevo `[🔍]`, o `[···]`. Al cambiar de playlist la búsqueda se descarta.
+
 **Sub-vista B — Catálogo de playlists**
 
 ```
@@ -349,32 +372,43 @@ Dos sub-vistas que se alternan.
 ### Pestaña "Ajustes"
 
 - **Reproducción**: mostrar nombre de archivo en vez de tag, reanudar al conectar auriculares, guardar posición de reproducción.
+- **Energía**: timeout de pantalla (Nunca / 10 s / 30 s / 1 min / 2 min / 5 min), modo de ahorro (Atenuar / Apagar / Solo inferior), apagar WiFi al iniciar, modo rápido New 3DS (804 MHz) y FPS de la interfaz (15 / 20 / 30 / 60).
 - **Ecualizador**: selector visual de presets (reemplaza el `Y+A` de v1).
-- **Apariencia**: abrir el editor de tema.
+- **Apariencia**: carátula pixelada (No / Suave 60 px / Media 45 px / Retro 30 px) y abrir el editor de tema.
 - **Atajos** y **Acerca de**: referencia rápida e info de la app.
 
-Ajustes guardados en `theme.cfg`:
+Todos los cambios se aplican al instante (sin reiniciar) y se guardan en `theme.cfg`:
 
 | Clave | Descripción |
 |-------|-------------|
 | `settings.show_filename` | Mostrar nombre de archivo en lugar de tag ID3 |
 | `settings.resume_on_headphone` | Reanudar audio al conectar auriculares |
 | `settings.save_playback_pos` | Guardar y restaurar la posición dentro de la canción |
+| `settings.screen_timeout` | Segundos de inactividad antes del ahorro de pantalla (0 = nunca) |
+| `settings.screen_off_mode` | 0 = atenuar · 1 = apagar ambas · 2 = apagar solo la inferior |
+| `settings.wifi_off` | Desactivar la radio WiFi al iniciar la app |
+| `settings.speedup` | Modo rápido de New 3DS (804 MHz + L2) con la tapa abierta |
+| `settings.fps` | FPS de la interfaz: 15, 20, 30 o 60 |
+| `settings.pixel_cover` | Carátula pixelada: 0 = off, o lado de la rejilla (60 / 45 / 30) |
+
+Los valores fuera de rango (p. ej. un `theme.cfg` editado a mano) se corrigen automáticamente al cargar.
 
 ## Controles físicos (v2)
 
 | Botón | Acción |
 |-------|--------|
-| `L` | Pista anterior (incluso con la tapa cerrada) |
-| `R` | Pista siguiente (incluso con la tapa cerrada) |
+| `L` | Pista anterior (incluso con la tapa cerrada o la pantalla apagada, sin encenderla) |
+| `R` | Pista siguiente (incluso con la tapa cerrada o la pantalla apagada, sin encenderla) |
 | `A` | Pestaña Actual: Play/Pausa · Listas: seleccionar/reproducir/abrir |
-| `B` | Volver de sub-vista (catálogo ↔ canciones) |
+| `B` | Volver de sub-vista (catálogo ↔ canciones) · cerrar la búsqueda |
 | `X` | Catálogo de playlists: renombrar el seleccionado |
 | `Y` | Marcar/desmarcar favorito (canción actual en Actual, o canción seleccionada en la lista) |
 | `D-pad ←/→` | Cambiar pestaña activa |
 | `D-pad ↑/↓` | Navegar la lista de la pestaña activa |
-| `START` | Salir de la aplicación |
+| `START` | Salir de la aplicación (con la pantalla apagada por inactividad, solo la despierta) |
 | `SELECT` | Abrir editor de tema (atajo rápido) |
+
+Con la pantalla apagada por el timeout de Energía, cualquier botón o toque (salvo `L`/`R`) la reenciende sin ejecutar nada más.
 
 ## Controles táctiles (v2)
 
@@ -386,4 +420,4 @@ Ajustes guardados en `theme.cfg`:
 | Tap en Temporizador / Favorito | Ciclar apagado automático / marcar favorito |
 | Tap o arrastrar listas | Reproducir/abrir, o scroll con inercia |
 | Tap en scrollbar | Salto instantáneo |
-| `[···]` / `[🔍]` / `[>|]` (header) | Catálogo / buscar / centrar canción actual |
+| `[···]` / `[🔍]` / `[>|]` (header) | Catálogo / buscar (toggle: abre o cierra la búsqueda) / centrar canción actual |

@@ -67,32 +67,47 @@ static void logErr(const char* msg) {
     fclose(lf);
 }
 
-// Historial: guarda las ultimas 50 canciones escuchadas en history.txt
-// Llamado en main cada vez que cambia la pista activa (via ReplayGain track).
+// Historial: guarda las ultimas 50 canciones escuchadas en history.txt.
+// Se mantiene en memoria y se vuelca a la SD cada 5 pistas y al salir,
+// para no despertar la SD en cada cambio de cancion (ahorro de bateria).
+// Un apagado abrupto pierde como mucho las 4 ultimas entradas.
+static const char* kHistFile = "sdmc:/3ds/MonPlayer3ds/history.txt";
+static std::vector<std::string> g_histLines;
+static bool g_histLoaded = false;
+static int  g_histDirty  = 0;   // entradas nuevas sin persistir
+
+static void historyFlush() {
+    if (g_histDirty == 0) return;
+    FILE* fw = fopen(kHistFile, "w");
+    if (fw) {
+        for (size_t i = 0; i < g_histLines.size() && i < 50; ++i)
+            fprintf(fw, "%s\n", g_histLines[i].c_str());
+        fclose(fw);
+    }
+    g_histDirty = 0;
+}
+
 static void logHistory(const std::string& title, const std::string& artist,
                        const std::string& path) {
-    static const char* kHist = "sdmc:/3ds/MonPlayer3ds/history.txt";
-    std::vector<std::string> lines;
-    FILE* fr = fopen(kHist, "r");
-    if (fr) {
-        char buf[512];
-        while (fgets(buf, sizeof(buf), fr) && lines.size() < 49) {
-            size_t n = strlen(buf);
-            while (n > 0 && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]='\0';
-            if (n > 0) lines.push_back(buf);
+    if (!g_histLoaded) {
+        FILE* fr = fopen(kHistFile, "r");
+        if (fr) {
+            char buf[512];
+            while (fgets(buf, sizeof(buf), fr) && g_histLines.size() < 49) {
+                size_t n = strlen(buf);
+                while (n > 0 && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]='\0';
+                if (n > 0) g_histLines.push_back(buf);
+            }
+            fclose(fr);
         }
-        fclose(fr);
+        g_histLoaded = true;
     }
     char entry[512];
     snprintf(entry, sizeof(entry), "%s|%s|%s",
              title.c_str(), artist.c_str(), path.c_str());
-    lines.insert(lines.begin(), entry);
-    FILE* fw = fopen(kHist, "w");
-    if (fw) {
-        for (size_t i = 0; i < lines.size() && i < 50; ++i)
-            fprintf(fw, "%s\n", lines[i].c_str());
-        fclose(fw);
-    }
+    g_histLines.insert(g_histLines.begin(), entry);
+    if (g_histLines.size() > 50) g_histLines.resize(50);
+    if (++g_histDirty >= 5) historyFlush();
 }
 
 // -----------------------------------------------------------------------
@@ -259,19 +274,20 @@ int main() {
     Theme theme;
     theme.load("default");
 
-    bool showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
-    bool resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
-    bool savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
+    bool showFilename      = false;   // settings.show_filename
+    bool resumeOnHeadphone = false;   // settings.resume_on_headphone
+    bool savePlaybackPos   = false;   // settings.save_playback_pos
     // Energia
-    int  screenTimeoutSec  = (int)theme.getFloat("settings.screen_timeout", 60.f);  // 0 = nunca
-    int  screenOffMode     = (int)theme.getFloat("settings.screen_off_mode",1.f);   // 0=atenuar 1=apagar 2=solo inferior
-    bool wifiOff           = (theme.getFloat("settings.wifi_off",           1.f) > 0.5f);
-    bool speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
-    int  renderFps         = (int)theme.getFloat("settings.fps",            15.f);  // 15/20/30/60
-    int  pixelCover        = (int)theme.getFloat("settings.pixel_cover",    0.f);   // 0=off, 60/45/30
+    int  screenTimeoutSec  = 60;      // settings.screen_timeout (0 = nunca)
+    int  screenOffMode     = 1;       // settings.screen_off_mode: 0=atenuar 1=apagar 2=solo inferior
+    bool wifiOff           = true;    // settings.wifi_off
+    bool speedupEnabled    = true;    // settings.speedup
+    int  renderFps         = 15;      // settings.fps (15/20/30/60)
+    int  pixelCover        = 0;       // settings.pixel_cover (0=off, 60/45/30)
 
-    auto reloadTheme = [&]() {
-        theme.load("default");
+    // Unico punto de lectura de settings desde el tema, con validacion de
+    // rangos (un theme.cfg editado a mano no debe producir estados raros).
+    auto loadSettings = [&]() {
         showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
         resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
         savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
@@ -281,9 +297,21 @@ int main() {
         speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
         renderFps         = (int)theme.getFloat("settings.fps",            15.f);
         pixelCover        = (int)theme.getFloat("settings.pixel_cover",    0.f);
+
+        if (screenTimeoutSec < 0) screenTimeoutSec = 0;
+        if (screenOffMode < 0 || screenOffMode > 2) screenOffMode = 1;
+        if (renderFps != 15 && renderFps != 20 && renderFps != 30 && renderFps != 60)
+            renderFps = 15;
+        if (pixelCover != 0 && pixelCover != 60 && pixelCover != 45 && pixelCover != 30)
+            pixelCover = 0;
         g_coverJob.pixelSize.store(pixelCover);
     };
-    g_coverJob.pixelSize.store(pixelCover);
+    loadSettings();
+
+    auto reloadTheme = [&]() {
+        theme.load("default");
+        loadSettings();
+    };
 
     // WiFi: la app no usa red, asi que apagar la radio ahorra bateria.
     // Es el mismo interruptor que el del menu HOME (persiste fuera de la app).
@@ -415,12 +443,16 @@ int main() {
                 std::vector<uint8_t> cov = readCoverFast(path);
                 if (cov.empty()) diag = 1;
                 else {
-                    px = decodeImageToPixels(cov.data(), cov.size(), 128);
+                    // Caratula pixelada: pedir al decoder el tamano final ya
+                    // reducido (los JPEG se decodifican a 1/2, 1/4 o 1/8 y el
+                    // box filter parte de muchos menos pixeles).
+                    int ps = g_coverJob.pixelSize.load();
+                    px = decodeImageToPixels(cov.data(), cov.size(),
+                                             ps > 0 ? (unsigned)ps : 128);
                     if (px.ok) {
-                        // Caratula pixelada: reducir a la rejilla elegida; la
-                        // mascara de esquinas se aplica ya en baja resolucion
-                        // (el radio escala con px.w, asi que queda proporcional).
-                        int ps = g_coverJob.pixelSize.load();
+                        // Reducir a la rejilla elegida; la mascara de esquinas
+                        // se aplica ya en baja resolucion (el radio escala con
+                        // px.w, asi que queda proporcional).
                         if (ps > 0) downscalePixels(px, (unsigned)ps);
                         applyRoundCornerMask(px, 6.f * (float)px.w / 124.f);
                     }
@@ -803,6 +835,44 @@ int main() {
     topStatus.headphone = checkHeadphone();
     int hpTimer = 0;
 
+    // Casos 4/5 de auriculares (transiciones con pantalla encendida o apagada
+    // y tapa abierta): pausar al desconectar, reanudar al conectar si la
+    // opcion esta activa. La tapa cerrada tiene semantica propia (casos 1-3 y
+    // 6: pausa incondicional sin auriculares) y no usa este helper.
+    auto updateHeadphoneCases = [&]() {
+        bool hp = checkHeadphone();
+        if (topStatus.headphone && !hp && audioOk && !audio.isPaused())
+            audio.togglePause();
+        if (!topStatus.headphone && hp && audioOk && audio.isPaused() && resumeOnHeadphone)
+            audio.togglePause();
+        topStatus.headphone = hp;
+    };
+
+    // Avance de pista + gapless en segundo plano (tapa cerrada o pantalla
+    // apagada, donde no hay UI). thresholdSec = margen de precarga de la
+    // siguiente pista: mas amplio cuanto mas lento gire el bucle que llama.
+    auto advanceTrackAndPreload = [&](double thresholdSec) {
+        if (!audioOk) return;
+        if (audio.finished()) {
+            audio.clearFinished();
+            const Track* t = pl.next();
+            if (t) audio.play(t->path);
+        }
+        if (audio.hasTrack()) {
+            double dur = audio.durationSeconds(), pos = audio.positionSeconds();
+            if (dur > 0.0 && (dur - pos) < thresholdSec && !nextPreloaded) {
+                const Track* nxt = pl.peekNext();
+                if (nxt) audio.setNext(nxt->path);
+                nextPreloaded = true;
+            }
+        }
+        if (audio.trackSwitched()) {
+            audio.clearTrackSwitched();
+            pl.next();
+            nextPreloaded = false;
+        }
+    };
+
     // -----------------------------------------------------------------------
     // Visualizador de barras
     // -----------------------------------------------------------------------
@@ -1062,26 +1132,8 @@ int main() {
             // Hay audio sonando (con auriculares): NO permitir sleep, cortaria la musica.
             setSleepAllowed(false);
 
-            // Avanzar pista si termino (en background)
-            if (audioOk && audio.finished()) {
-                audio.clearFinished();
-                const Track* t = pl.next();
-                if (t) audio.play(t->path);
-            }
-            // Gapless en lid-closed
-            if (audioOk && audio.hasTrack()) {
-                double dur = audio.durationSeconds(), pos = audio.positionSeconds();
-                if (dur > 0.0 && (dur - pos) < 5.0 && !nextPreloaded) {
-                    const Track* nxt = pl.peekNext();
-                    if (nxt) audio.setNext(nxt->path);
-                    nextPreloaded = true;
-                }
-            }
-            if (audioOk && audio.trackSwitched()) {
-                audio.clearTrackSwitched();
-                pl.next();
-                nextPreloaded = false;
-            }
+            // Avance de pista + gapless (umbral amplio: bucle a 5Hz)
+            advanceTrackAndPreload(5.0);
             g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
             // No refrescar caratulas con la pantalla apagada: nadie las ve y el
             // decode gasta CPU + SD. Se vuelven a cargar al abrir la tapa (la rama
@@ -1118,33 +1170,9 @@ int main() {
             g_metaJob.paused.store(true);
             g_durJob.paused.store(true);
 
-            // Auriculares: casos 4/5 (igual que con la tapa abierta normal)
-            bool hp = checkHeadphone();
-            if (topStatus.headphone && !hp && audioOk && !audio.isPaused())
-                audio.togglePause();
-            if (!topStatus.headphone && hp && audioOk && audio.isPaused() && resumeOnHeadphone)
-                audio.togglePause();
-            topStatus.headphone = hp;
-
-            // Avanzar pista si termino + gapless (igual que tapa cerrada)
-            if (audioOk && audio.finished()) {
-                audio.clearFinished();
-                const Track* t = pl.next();
-                if (t) audio.play(t->path);
-            }
-            if (audioOk && audio.hasTrack()) {
-                double dur = audio.durationSeconds(), pos = audio.positionSeconds();
-                if (dur > 0.0 && (dur - pos) < 5.0 && !nextPreloaded) {
-                    const Track* nxt = pl.peekNext();
-                    if (nxt) audio.setNext(nxt->path);
-                    nextPreloaded = true;
-                }
-            }
-            if (audioOk && audio.trackSwitched()) {
-                audio.clearTrackSwitched();
-                pl.next();
-                nextPreloaded = false;
-            }
+            updateHeadphoneCases();
+            // Avance de pista + gapless (umbral amplio: bucle a 10Hz)
+            advanceTrackAndPreload(5.0);
             g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
             pollDurations(); pollMeta();
             framesPerIter = 6;                    // 100ms ≈ 6 frames
@@ -1169,8 +1197,10 @@ int main() {
         // ---- Tras despertar: esperar a que se suelte el boton/toque ----
         // Si no, el toque que desperto la pantalla ejecutaria una accion de
         // UI en los frames siguientes (tap fantasma sobre lo que hubiera).
+        // L/R se excluyen (igual que en el wake): mantener L para saltar
+        // pistas no debe congelar la UI recien despertada.
         if (wakeRelease) {
-            if ((kDown | kHeld) == 0) {
+            if (((kDown | kHeld) & ~(u32)(KEY_L | KEY_R)) == 0) {
                 wakeRelease = false;
             } else {
                 gspWaitForVBlank();
@@ -1210,17 +1240,7 @@ int main() {
         // ---- Tapa abierta: sondeo de auriculares cada 30 frames ----
         if (++hpTimer >= 30) {
             hpTimer = 0;
-            bool hp = checkHeadphone();
-
-            // Caso 4: se desconectan auriculares → pausar
-            if (topStatus.headphone && !hp && audioOk && !audio.isPaused())
-                audio.togglePause();
-
-            // Caso 5: se conectan auriculares (tapa abierta, estaba pausado)
-            if (!topStatus.headphone && hp && audioOk && audio.isPaused() && resumeOnHeadphone)
-                audio.togglePause();
-
-            topStatus.headphone = hp;
+            updateHeadphoneCases();
         }
 
         // ---- Gapless: precargar siguiente cuando quedan ~3s ----
@@ -1344,14 +1364,8 @@ int main() {
             }
         }
 
-        // ---- Visualizador ----
-        clock += DT;
-        for (int i = 0; i < TopVisualizer::N; ++i) {
-            vis.phase[i] += DT * (1.8f + i * 0.25f);
-            float lvl    = playing ? audio.level() : 0.f;
-            float target = lvl * (0.55f + 0.45f * (0.5f + 0.5f * sinf(vis.phase[i])));
-            vis.val[i]  += (target - vis.val[i]) * 0.16f;
-        }
+        // (El visualizador se actualiza en la seccion de DIBUJO: solo hace
+        // falta en los frames que de verdad se dibujan.)
 
         // ---- Touch: lectura con tolerancia a microcortes ----
         touchPosition touch; hidTouchRead(&touch);
@@ -1400,54 +1414,8 @@ int main() {
             inThemeEditor = true;
         }
 
-        // ---- Construir colores del tema para cada modulo ----
-        Color cBgTop  = theme.getColor("color.bg_top",    Color(20,20,28));
-        Color cBgBot  = theme.getColor("color.bg_bottom", Color(26,26,38));
-        Color cText   = theme.getColor("color.text",      Color(237,237,239));
-        Color cDim    = theme.getColor("color.text_dim",  Color(122,122,142));
-        Color cAccent = theme.getColor("color.accent",    Color(90,200,170));
-        Color cBar    = theme.getColor("color.progress",  Color(90,200,170));
-        u32 cPanel    = theme.getColor("color.panel",     Color(17,17,32)).abgr();
-        u32 cSep      = theme.getColor("color.separator", Color(37,37,58)).abgr();
-        u32 cRowHl    = theme.getColor("color.row_active",Color(45,45,60)).abgr();
-        u32 cBtn      = theme.getColor("color.button",    Color(32,32,54)).abgr();
-
-        TopColors topColors{ cBgTop.abgr(), cPanel, cSep,
-                             cText.abgr(), cAccent.abgr(), cDim.abgr(), cBar.abgr() };
-
-        // Layout de la caratula (editable desde el editor de tema).
-        TopLayout topLayout;
-        topLayout.coverSize       = theme.getFloat("layout.cover_size",    180.f);
-        topLayout.coverRadius     = theme.getFloat("layout.cover_radius",    8.f);
-        topLayout.coverPad        = theme.getFloat("layout.cover_border",    4.f);
-        topLayout.coverOutline    = theme.getFloat("layout.cover_outline",  1.5f);
-        topLayout.coverFillCol    = theme.getColor("color.cover_fill",    Color(0,0,0)).abgr();
-        topLayout.coverOutlineCol = theme.getColor("color.cover_outline", Color(77,73,73)).abgr();
-
-        // Colores de boton derivados del tema:
-        //  - inactivo: relleno color.button, borde color.separator
-        //  - activo:   relleno = acento oscurecido, borde = acento
-        Color cAccDark((uint8_t)(cAccent.r/4), (uint8_t)(cAccent.g/4),
-                       (uint8_t)(cAccent.b/4), 255);
-        PlayerColors playerColors{
-            cBgBot.abgr(), cPanel, cSep,
-            cText.abgr(), cDim.abgr(), cAccent.abgr(),
-            cBar.abgr(), cSep,
-            cBtn,            // btnFill   (inactivo)
-            cSep,            // btnBorder (inactivo)
-            cAccDark.abgr(), // btnOnFill (activo)
-            cAccent.abgr()   // btnOnBorder (activo)
-        };
-
-        PlaylistsColors plColors{
-            cBgBot.abgr(), cPanel, cSep,
-            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
-        };
-
-        SettingsColors setColors{
-            cBgBot.abgr(), cPanel, cSep,
-            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
-        };
+        // (Los colores del tema se construyen en la seccion de DIBUJO: ~25
+        // busquedas por clave de texto que solo consume el codigo de dibujo.)
 
         // ---- Update de la pestana activa ----
         if (activeTab == TAB_PLAYER) {
@@ -1529,6 +1497,10 @@ int main() {
                 tabPlaylists.songScrollF = 0.f;
                 tabPlaylists.songCursor  = 0;
                 tabPlaylists.subView     = 0;
+                // Descartar la busqueda: sus indices apuntaban al playlist anterior
+                tabPlaylists.searchOpen = false;
+                tabPlaylists.searchResults.clear();
+                tabPlaylists.searchQuery.clear();
             }
             if (res.playSong) {
                 playFromView(res.songOrderIdx);
@@ -1622,7 +1594,13 @@ int main() {
                                 for (auto& c : sL) c = (char)tolower((unsigned char)c);
                                 return sL.find(qLow) != std::string::npos;
                             };
-                            if (has(t->title) || has(t->artist) || has(t->album))
+                            // Buscar tambien en el nombre de archivo: cubre el
+                            // modo "Nombre de archivo" y pistas cuyos metadatos
+                            // aun no se han escaneado (title/artist vacios).
+                            size_t sl  = t->path.rfind('/');
+                            std::string fn = (sl != std::string::npos)
+                                             ? t->path.substr(sl + 1) : t->path;
+                            if (has(t->title) || has(t->artist) || has(t->album) || has(fn))
                                 tabPlaylists.searchResults.push_back((int)si);
                         }
                         tabPlaylists.searchOpen = true;
@@ -1721,6 +1699,73 @@ int main() {
             gspWaitForVBlank();   // mantener el ritmo de 60Hz sin dibujar
             continue;
         }
+
+        // ---- Visualizador (solo en frames dibujados) ----
+        // dtR compensa los frames saltados para que la animacion vaya a la
+        // misma velocidad con cualquier fps; el factor de suavizado tambien.
+        {
+            const float dtR    = DT * (float)renderDiv;
+            const float smooth = clampf(0.16f * (float)renderDiv, 0.f, 1.f);
+            clock += dtR;
+            for (int i = 0; i < TopVisualizer::N; ++i) {
+                vis.phase[i] += dtR * (1.8f + i * 0.25f);
+                float lvl    = playing ? audio.level() : 0.f;
+                float target = lvl * (0.55f + 0.45f * (0.5f + 0.5f * sinf(vis.phase[i])));
+                vis.val[i]  += (target - vis.val[i]) * smooth;
+            }
+        }
+
+        // ---- Construir colores del tema para cada modulo ----
+        // Busquedas por clave de texto: solo en frames dibujados, que es
+        // donde se consumen.
+        Color cBgTop  = theme.getColor("color.bg_top",    Color(20,20,28));
+        Color cBgBot  = theme.getColor("color.bg_bottom", Color(26,26,38));
+        Color cText   = theme.getColor("color.text",      Color(237,237,239));
+        Color cDim    = theme.getColor("color.text_dim",  Color(122,122,142));
+        Color cAccent = theme.getColor("color.accent",    Color(90,200,170));
+        Color cBar    = theme.getColor("color.progress",  Color(90,200,170));
+        u32 cPanel    = theme.getColor("color.panel",     Color(17,17,32)).abgr();
+        u32 cSep      = theme.getColor("color.separator", Color(37,37,58)).abgr();
+        u32 cRowHl    = theme.getColor("color.row_active",Color(45,45,60)).abgr();
+        u32 cBtn      = theme.getColor("color.button",    Color(32,32,54)).abgr();
+
+        TopColors topColors{ cBgTop.abgr(), cPanel, cSep,
+                             cText.abgr(), cAccent.abgr(), cDim.abgr(), cBar.abgr() };
+
+        // Layout de la caratula (editable desde el editor de tema).
+        TopLayout topLayout;
+        topLayout.coverSize       = theme.getFloat("layout.cover_size",    180.f);
+        topLayout.coverRadius     = theme.getFloat("layout.cover_radius",    8.f);
+        topLayout.coverPad        = theme.getFloat("layout.cover_border",    4.f);
+        topLayout.coverOutline    = theme.getFloat("layout.cover_outline",  1.5f);
+        topLayout.coverFillCol    = theme.getColor("color.cover_fill",    Color(0,0,0)).abgr();
+        topLayout.coverOutlineCol = theme.getColor("color.cover_outline", Color(77,73,73)).abgr();
+
+        // Colores de boton derivados del tema:
+        //  - inactivo: relleno color.button, borde color.separator
+        //  - activo:   relleno = acento oscurecido, borde = acento
+        Color cAccDark((uint8_t)(cAccent.r/4), (uint8_t)(cAccent.g/4),
+                       (uint8_t)(cAccent.b/4), 255);
+        PlayerColors playerColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(),
+            cBar.abgr(), cSep,
+            cBtn,            // btnFill   (inactivo)
+            cSep,            // btnBorder (inactivo)
+            cAccDark.abgr(), // btnOnFill (activo)
+            cAccent.abgr()   // btnOnBorder (activo)
+        };
+
+        PlaylistsColors plColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
+        };
+
+        SettingsColors setColors{
+            cBgBot.abgr(), cPanel, cSep,
+            cText.abgr(), cDim.abgr(), cAccent.abgr(), cRowHl
+        };
+
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         pollCover();   // seguro hacerlo aqui: GPU ya termino el frame anterior
 
@@ -1811,6 +1856,7 @@ int main() {
 
     pl.saveMetaCache();
     viewPl.saveMetaCache();
+    historyFlush();   // persistir las entradas de historial pendientes
 
     g_coverJob.running.store(false);
     g_durJob.running.store(false);

@@ -201,6 +201,114 @@ static std::string cleanMetaText(std::string s) {
     return out;
 }
 
+// ¿Son los bytes una secuencia UTF-8 valida? (rechaza bytes sueltos Latin-1)
+static bool isValidUtf8(const unsigned char* p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = p[i];
+        size_t cont;                        // bytes de continuacion esperados
+        if      (c < 0x80)          { ++i; continue; }
+        else if ((c & 0xE0) == 0xC0) cont = 1;
+        else if ((c & 0xF0) == 0xE0) cont = 2;
+        else if ((c & 0xF8) == 0xF0) cont = 3;
+        else return false;
+        if (i + cont >= len) return false;
+        for (size_t k = 1; k <= cont; ++k)
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+        i += cont + 1;
+    }
+    return true;
+}
+
+// Codepoints Unicode del rango 0x80-0x9F de Windows-1252. En la practica
+// los tags "Latin-1" vienen de Windows, donde ese rango son comillas curvas,
+// apostrofes, guiones largos, etc. (en ISO-8859-1 puro serian controles).
+static const uint16_t kCp1252High[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+static void appendUtf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out += (char)cp;
+    } else if (cp < 0x800) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+// Precompone acentos combinantes (texto NFD, tipico de archivos creados en
+// macOS): "a" + U+0301 (CC 81 en UTF-8) → "á". La fuente de la 3DS no tiene
+// marcas combinantes y las pintaria como un acento suelto junto a la letra.
+static std::string precomposeLatin(const std::string& s) {
+    // Las marcas U+0300-U+0308 se codifican como 0xCC 0x80-0x88.
+    if (s.find('\xCC') == std::string::npos) return s;
+
+    struct Combo { char base; uint8_t mark; uint16_t outCp; };
+    static const Combo kCombos[] = {
+        // U+0301 acute (0x81)         U+0300 grave (0x80)
+        {'a',0x81,0x00E1},{'e',0x81,0x00E9},{'i',0x81,0x00ED},
+        {'o',0x81,0x00F3},{'u',0x81,0x00FA},{'A',0x81,0x00C1},
+        {'E',0x81,0x00C9},{'I',0x81,0x00CD},{'O',0x81,0x00D3},
+        {'U',0x81,0x00DA},
+        {'a',0x80,0x00E0},{'e',0x80,0x00E8},{'i',0x80,0x00EC},
+        {'o',0x80,0x00F2},{'u',0x80,0x00F9},
+        // U+0303 tilde (0x83)         U+0308 dieresis (0x88)
+        {'n',0x83,0x00F1},{'N',0x83,0x00D1},{'a',0x83,0x00E3},
+        {'o',0x83,0x00F5},
+        {'u',0x88,0x00FC},{'U',0x88,0x00DC},{'o',0x88,0x00F6},
+        {'a',0x88,0x00E4},{'e',0x88,0x00EB},{'i',0x88,0x00EF},
+    };
+
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (!out.empty() && (unsigned char)s[i] == 0xCC && i + 1 < s.size()) {
+            uint8_t mark = (unsigned char)s[i + 1];
+            char base = out.back();
+            bool combined = false;
+            for (const Combo& c : kCombos) {
+                if (c.base == base && c.mark == mark) {
+                    out.pop_back();
+                    appendUtf8(out, c.outCp);
+                    combined = true;
+                    break;
+                }
+            }
+            if (combined) { ++i; continue; }  // saltar el byte de la marca
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+std::string textToUtf8(const std::string& s) {
+    const unsigned char* p = (const unsigned char*)s.data();
+    size_t len = s.size();
+    bool ascii = true;
+    for (size_t i = 0; i < len; ++i)
+        if (p[i] >= 0x80) { ascii = false; break; }
+    if (ascii) return s;
+    if (isValidUtf8(p, len)) return precomposeLatin(s);
+    // No es UTF-8: interpretar como Windows-1252 (superset practico de
+    // Latin-1: las tildes coinciden y 0x80-0x9F son puntuacion real).
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = p[i];
+        if (c < 0x80)      appendUtf8(out, c);
+        else if (c < 0xA0) appendUtf8(out, kCp1252High[c - 0x80]);
+        else               appendUtf8(out, c);
+    }
+    return out;
+}
+
 static bool iequals(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -240,14 +348,19 @@ static std::string decodeId3TextPayload(const uint8_t* data, size_t size) {
     size_t len = size - 1;
 
     if (enc == 0 || enc == 3) {
-        // Latin-1 / UTF-8: terminador de 1 byte
+        // Latin-1 (0) / UTF-8 (3): terminador de 1 byte
         if (len > 0 && p[len - 1] == 0) --len;
         if (len == 0) return "";
         if (len >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
             p += 3;
             len -= 3;
         }
-        return cleanMetaText(std::string((const char*)p, len));
+        std::string raw((const char*)p, len);
+        // enc 0 declara Latin-1, pero muchos taggers guardan UTF-8 con
+        // encoding 0: textToUtf8 respeta el UTF-8 valido y solo convierte
+        // los bytes que de verdad son Latin-1 (antes una "é" salia como "?").
+        if (enc == 0) raw = textToUtf8(raw);
+        return cleanMetaText(std::move(raw));
     }
     if (enc == 1) {
         // UTF-16 con BOM: utf16ToUtf8 ya para en cu==0, no stripear aqui
@@ -689,11 +802,14 @@ TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
                 fillFromMpg123Texts(v2, meta);
 
             if (v1) {
+                // ID3v1 es siempre Latin-1: convertir a UTF-8 para que las
+                // tildes no salgan como "?" (textToUtf8 tambien tolera tags
+                // escritos en UTF-8 por herramientas descuidadas).
                 auto field = [](const char* c, size_t n) {
                     size_t len = 0;
                     while (len < n && c[len] != '\0') ++len;
                     while (len > 0 && c[len - 1] == ' ') --len;
-                    return std::string(c, len);
+                    return textToUtf8(std::string(c, len));
                 };
                 if (meta.title.empty()) meta.title = field(v1->title, 30);
                 if (meta.artist.empty()) meta.artist = field(v1->artist, 30);

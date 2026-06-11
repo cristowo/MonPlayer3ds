@@ -1,4 +1,13 @@
+// Silencia las "notes" de GCC sobre el cambio de ABI de ARM en GCC 7.1
+// (-Wpsabi), que dispara std::sort sobre structs con std::string. Son
+// puramente informativas: solo importarian al enlazar con codigo compilado
+// con GCC <7.1, que aqui no existe. Se silencia en el fuente (y no solo en
+// el Makefile) para que aplique tambien en entornos de build que ignoran
+// o sobreescriben las flags del proyecto.
+#pragma GCC diagnostic ignored "-Wpsabi"
+
 #include "lyrics.h"
+#include "metadata.h"   // textToUtf8: .lrc guardados en ANSI/Latin-1
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -64,7 +73,9 @@ bool Lyrics::loadForSong(const std::string& songPath) {
         if (nTimes == 0) continue;   // linea de metadatos o sin timestamp
 
         while (*p == ' ' || *p == '\t') ++p;
-        std::string text = p;
+        // Asegurar UTF-8 valido: hay .lrc guardados en ANSI/Latin-1 y sus
+        // tildes serian bytes invalidos que la fuente pinta rotos.
+        std::string text = textToUtf8(std::string(p));
         for (int i = 0; i < nTimes; ++i)
             lines.push_back({ times[i], text });
     }

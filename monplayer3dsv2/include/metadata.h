@@ -43,3 +43,10 @@ TrackMeta readTrackMetaText(const std::string& path);
 // muchisimo mas rapido que readTrackMeta(path, true) en hardware lento.
 // Devuelve los bytes de la imagen (JPEG/PNG) o un vector vacio si no hay.
 std::vector<uint8_t> readCoverFast(const std::string& path);
+
+// Garantiza UTF-8 valido para renderizar: si los bytes ya son UTF-8 valido
+// se devuelven tal cual; si no, se interpretan como Latin-1 (ISO-8859-1) y
+// se convierten. Para tags ID3 con encoding 0 (donde ademas muchos taggers
+// guardan UTF-8 mintiendo en el encoding) y para archivos .lrc en ANSI.
+// Sin esto, una "é" Latin-1 (0xE9) es UTF-8 invalido y se pinta como "?".
+std::string textToUtf8(const std::string& s);

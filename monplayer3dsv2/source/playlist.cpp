@@ -145,6 +145,11 @@ bool Playlist::load(const std::string& folderName) {
                     auto it = cache.find(cacheKey);
 
                     if (it != cache.end()) {
+                        // textToUtf8 sanea textos de caches viejas escritas
+                        // antes del fix de encoding (tildes Latin-1 -> "?").
+                        it->second.title  = textToUtf8(it->second.title);
+                        it->second.artist = textToUtf8(it->second.artist);
+                        it->second.album  = textToUtf8(it->second.album);
                         // Cache hit por nombre: confiar sin stat (clave para un
                         // arranque rapido — stat es lento en la FAT del 3DS).
                         // Agregar/eliminar canciones se detecta igual via readdir;

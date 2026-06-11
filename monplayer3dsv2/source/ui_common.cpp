@@ -51,11 +51,19 @@ void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
         return;
     }
 
+    // No cortar en medio de una secuencia UTF-8 multibyte: dejaria bytes
+    // sueltos que la fuente pinta como caracteres rotos/"?". snapUtf8
+    // retrocede el corte hasta el inicio del caracter.
+    auto snapUtf8 = [&text](size_t n) {
+        while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) --n;
+        return n;
+    };
+
     std::string ell = "...";
     size_t lo = 0, hi = text.size();
     while (lo < hi) {
         size_t mid = lo + (hi - lo + 1) / 2;
-        std::string trial = text.substr(0, mid) + "...";
+        std::string trial = text.substr(0, snapUtf8(mid)) + "...";
         if (!uiParseText(&probe, buf, trial))
             break;
         C2D_TextGetDimensions(&probe, scale, scale, &w, &h);
@@ -65,7 +73,7 @@ void uiDrawTextEllipsis(C2D_TextBuf buf, const std::string& text,
             hi = mid - 1;
     }
     if (lo > 0)
-        ell = text.substr(0, lo) + "...";
+        ell = text.substr(0, snapUtf8(lo)) + "...";
 
     uiDrawTextLine(buf, ell, x, y, z, scale, color);
 }

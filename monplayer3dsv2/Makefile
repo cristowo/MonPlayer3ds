@@ -26,7 +26,10 @@ ICON        := icon.png
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections \
             $(ARCH) $(INCLUDE) -D__3DS__
-CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
+# -Wno-psabi: silencia las "notes" de GCC sobre el cambio de ABI de ARM en
+# GCC 7.1 (parameter passing for argument...). Solo afectarian al enlazar
+# con codigo compilado con GCC <7.1, cosa que aqui no ocurre.
+CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17 -Wno-psabi
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 

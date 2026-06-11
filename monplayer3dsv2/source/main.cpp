@@ -235,12 +235,16 @@ struct Toast {
 // Dibuja el tab bar (3 pestanas) en la pantalla inferior.
 // Llamado desde main cada frame antes de dibujar el contenido de la pestana.
 // -----------------------------------------------------------------------
+// El tab bar va a z ALTO (0.90+): las listas con scroll suave (Ajustes)
+// dibujan filas parcialmente por encima de y=24 con z de 0.3-0.5, y con el
+// depth test gana el z mayor aunque el tab bar se dibuje despues. Con z alto
+// el tab bar siempre tapa lo que se deslice por debajo.
 static void drawTabBar(C2D_TextBuf buf, int activeTab,
                        u32 bgCol, u32 panelCol, u32 sepCol,
                        u32 textCol, u32 accentCol) {
     static const char* kLabels[3] = { "Actual", "Playlists", "Ajustes" };
-    C2D_DrawRectSolid(0, 0, 0.2f, 320.f, TABBAR_H, panelCol);
-    C2D_DrawRectSolid(0, TABBAR_H - 1.f, 0.25f, 320.f, 1.f, sepCol);
+    C2D_DrawRectSolid(0, 0, 0.90f, 320.f, TABBAR_H, panelCol);
+    C2D_DrawRectSolid(0, TABBAR_H - 1.f, 0.91f, 320.f, 1.f, sepCol);
 
     for (int i = 0; i < 3; ++i) {
         float x = i * TABBAR_W;
@@ -248,17 +252,17 @@ static void drawTabBar(C2D_TextBuf buf, int activeTab,
 
         // Fondo de la pestana activa
         if (active)
-            C2D_DrawRectSolid(x, 0, 0.22f, TABBAR_W, TABBAR_H - 1.f,
+            C2D_DrawRectSolid(x, 0, 0.92f, TABBAR_W, TABBAR_H - 1.f,
                               bgCol & 0xDDFFFFFF);
 
         // Linea indicadora en la parte inferior de la pestana activa
         if (active)
-            C2D_DrawRectSolid(x + 2.f, TABBAR_H - 3.f, 0.26f,
+            C2D_DrawRectSolid(x + 2.f, TABBAR_H - 3.f, 0.94f,
                               TABBAR_W - 4.f, 2.f, accentCol);
 
         // Separador vertical entre pestanas
         if (i > 0)
-            C2D_DrawRectSolid(x, 2.f, 0.23f, 1.f, TABBAR_H - 4.f, sepCol);
+            C2D_DrawRectSolid(x, 2.f, 0.93f, 1.f, TABBAR_H - 4.f, sepCol);
 
         // Etiqueta
         C2D_Text tx; C2D_TextBufClear(buf);
@@ -268,7 +272,7 @@ static void drawTabBar(C2D_TextBuf buf, int activeTab,
         C2D_DrawText(&tx, C2D_WithColor,
                      uiSnapCoord(x + (TABBAR_W - tw) * 0.5f),
                      uiSnapCoord((TABBAR_H - th) * 0.5f - 1.f),
-                     0.3f, 0.40f, 0.40f, tcol);
+                     0.96f, 0.40f, 0.40f, tcol);
     }
 }
 

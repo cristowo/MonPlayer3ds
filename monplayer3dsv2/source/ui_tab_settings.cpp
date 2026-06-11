@@ -213,7 +213,11 @@ TabSettingsResult uiTabSettingsUpdate(TabSettingsState&   st,
         st.touchVelocity = 0.f;
         st.scrollV       = 0.f;
     }
-    if (tActive && !tJustPressed) {
+    // Solo cuentan los gestos que EMPEZARON dentro del area de la lista:
+    // un toque sobre el tab bar (y < LIST_Y0) no debe scrollear ni activar
+    // la fila que este escondida debajo del header.
+    bool startedInList = (st.touchStartY >= LIST_Y0);
+    if (tActive && !tJustPressed && startedInList) {
         bool hasTouch = (touch.px != 0 || touch.py != 0);
         if (hasTouch) {
             float dy = (float)ty - st.touchLastY;
@@ -232,7 +236,7 @@ TabSettingsResult uiTabSettingsUpdate(TabSettingsState&   st,
         if (st.touchMoved) st.scrollV = st.touchVelocity;
         st.touchVelocity = 0.f;
     }
-    if (tJustReleased && !st.touchMoved) {
+    if (tJustReleased && !st.touchMoved && startedInList) {
         // Usar la posicion donde SE PRESIONO (touchStartY), no donde se soltó.
         // En el frame de tJustReleased, touch.py = 0 (frame de gracia).
         int tapY = (int)st.touchStartY;

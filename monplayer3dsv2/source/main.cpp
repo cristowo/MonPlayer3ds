@@ -118,6 +118,9 @@ struct CoverJob {
     int diag = 0;
     std::atomic<bool> resultReady{false};
     std::atomic<bool> running{true};
+    // Caratula pixelada: 0 = normal; >0 = reducir a ese lado en px (el hilo
+    // hace el downscale; la GPU escala luego con nearest para ver pixeles).
+    std::atomic<int> pixelSize{0};
 };
 static CoverJob g_coverJob;
 
@@ -133,6 +136,8 @@ struct DurationJob {
     uint32_t resultGen = 0;
     std::atomic<bool> resultReady{false};
     std::atomic<bool> running{true};
+    // Aparcado con la tapa cerrada: el hilo idlea y deja de leer la SD.
+    std::atomic<bool> paused{false};
 };
 static DurationJob g_durJob;
 
@@ -152,6 +157,8 @@ struct MetaJob {
     // El hilo principal lo actualiza cada frame para que el hilo meta
     // duerma mas tiempo cuando el audio esta sonando (no saturar la SD).
     std::atomic<bool> audioPlaying{false};
+    // Aparcado con la tapa cerrada: el hilo idlea y deja de leer la SD.
+    std::atomic<bool> paused{false};
 };
 static MetaJob g_metaJob;
 
@@ -237,6 +244,7 @@ int main() {
     osSetSpeedupEnable(true);   // cache L2 + max clock en New 3DS
     ptmuInit();
     mcuHwcInit();
+    gspLcdInit();   // control de retroiluminacion (timeout de pantalla)
     dspInit();
 
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
@@ -254,13 +262,38 @@ int main() {
     bool showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
     bool resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
     bool savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
+    // Energia
+    int  screenTimeoutSec  = (int)theme.getFloat("settings.screen_timeout", 60.f);  // 0 = nunca
+    bool screenOffMode     = (theme.getFloat("settings.screen_off_mode",    1.f) > 0.5f); // 1=apagar 0=atenuar
+    bool wifiOff           = (theme.getFloat("settings.wifi_off",           1.f) > 0.5f);
+    bool speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
+    int  renderFps         = (int)theme.getFloat("settings.fps",            15.f);  // 15/20/30/60
+    int  pixelCover        = (int)theme.getFloat("settings.pixel_cover",    0.f);   // 0=off, 60/45/30
 
     auto reloadTheme = [&]() {
         theme.load("default");
         showFilename      = (theme.getFloat("settings.show_filename",      0.f) > 0.5f);
         resumeOnHeadphone = (theme.getFloat("settings.resume_on_headphone",0.f) > 0.5f);
         savePlaybackPos   = (theme.getFloat("settings.save_playback_pos",  0.f) > 0.5f);
+        screenTimeoutSec  = (int)theme.getFloat("settings.screen_timeout", 60.f);
+        screenOffMode     = (theme.getFloat("settings.screen_off_mode",    1.f) > 0.5f);
+        wifiOff           = (theme.getFloat("settings.wifi_off",           1.f) > 0.5f);
+        speedupEnabled    = (theme.getFloat("settings.speedup",            1.f) > 0.5f);
+        renderFps         = (int)theme.getFloat("settings.fps",            15.f);
+        pixelCover        = (int)theme.getFloat("settings.pixel_cover",    0.f);
+        g_coverJob.pixelSize.store(pixelCover);
     };
+    g_coverJob.pixelSize.store(pixelCover);
+
+    // WiFi: la app no usa red, asi que apagar la radio ahorra bateria.
+    // Es el mismo interruptor que el del menu HOME (persiste fuera de la app).
+    auto setWifiEnabled = [](bool enable) {
+        if (R_SUCCEEDED(nwmExtInit())) {
+            NWMEXT_ControlWirelessEnabled(enable);
+            nwmExtExit();
+        }
+    };
+    if (wifiOff) setWifiEnabled(false);
 
     // -----------------------------------------------------------------------
     // Sistemas de datos
@@ -383,7 +416,14 @@ int main() {
                 if (cov.empty()) diag = 1;
                 else {
                     px = decodeImageToPixels(cov.data(), cov.size(), 128);
-                    if (px.ok) applyRoundCornerMask(px, 6.f * (float)px.w / 124.f);
+                    if (px.ok) {
+                        // Caratula pixelada: reducir a la rejilla elegida; la
+                        // mascara de esquinas se aplica ya en baja resolucion
+                        // (el radio escala con px.w, asi que queda proporcional).
+                        int ps = g_coverJob.pixelSize.load();
+                        if (ps > 0) downscalePixels(px, (unsigned)ps);
+                        applyRoundCornerMask(px, 6.f * (float)px.w / 124.f);
+                    }
                     else diag = 2;
                 }
                 LightLock_Lock(&g_coverJob.lock);
@@ -400,6 +440,7 @@ int main() {
 
     auto durationThreadFn = +[](void*) {
         while (g_durJob.running.load()) {
+            if (g_durJob.paused.load()) { svcSleepThread(200 * 1000000LL); continue; }
             std::string path; uint32_t gen = 0; bool work = false;
             LightLock_Lock(&g_durJob.lock);
             if (g_durJob.nextIndex < g_durJob.queue.size()) {
@@ -428,6 +469,7 @@ int main() {
 
     auto metaThreadFn = +[](void*) {
         while (g_metaJob.running.load()) {
+            if (g_metaJob.paused.load()) { svcSleepThread(200 * 1000000LL); continue; }
             std::string path; uint32_t gen = 0; bool work = false;
             LightLock_Lock(&g_metaJob.lock);
             if (g_metaJob.nextIndex < g_metaJob.queue.size()) {
@@ -502,7 +544,9 @@ int main() {
         LightLock_Unlock(&g_coverJob.lock);
         if (forPath == coverForPath && px.ok) {
             currentCover.free();
-            currentCover = uploadPixelsToGpu(px);
+            // pixelCover > 0: filtro nearest para que la GPU escale la
+            // miniatura mostrando pixeles nitidos (estilo pixel art).
+            currentCover = uploadPixelsToGpu(px, pixelCover > 0);
         }
     };
 
@@ -846,6 +890,68 @@ int main() {
     };
 
     // -----------------------------------------------------------------------
+    // Timeout de pantalla con la tapa abierta (settings.screen_timeout):
+    // tras N segundos sin input se atenua el brillo o se apaga la
+    // retroiluminacion (settings.screen_off_mode). Cualquier boton o toque
+    // despierta. La retroiluminacion es el mayor consumo de la consola.
+    // -----------------------------------------------------------------------
+    enum class ScrPower { On, Dim, Off };
+    ScrPower scrPower        = ScrPower::On;
+    int      idleFrames      = 0;
+    u32      savedBrightness = 0;      // brillo del usuario antes de atenuar
+    bool     prevLidClosed   = false;  // para despertar al abrir la tapa
+    bool     wakeRelease     = false;  // esperar a soltar el input que desperto
+
+    // OJO con la API de GSPLCD: PowerOn/OffBacklight reciben un BITMASK de
+    // pantallas (GSPLCD_SCREEN_BOTH vale), pero las llamadas de brillo
+    // (Get/SetBrightness/SetBrightnessRaw) reciben un INDICE: 1=superior,
+    // 2=inferior. Pasarles el bitmask 3 no hace nada. Ademas GetBrightness
+    // solo funciona en New 3DS (en Old 3DS esta stubbed), asi que el brillo
+    // original puede no ser legible: en ese caso se restaura al nivel 3.
+    auto screenWake = [&]() {
+        if (scrPower == ScrPower::Off) {
+            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+        } else if (scrPower == ScrPower::Dim) {
+            if (savedBrightness >= 0x10) {
+                // Restauracion exacta (raw 0x10..0xAC leido al atenuar).
+                GSPLCD_SetBrightnessRaw(1, savedBrightness);
+                GSPLCD_SetBrightnessRaw(2, savedBrightness);
+            } else {
+                // Old 3DS: no se pudo leer el brillo original. Nivel medio
+                // del menu HOME (3 de 5) como mejor aproximacion.
+                GSPLCD_SetBrightness(1, 3);
+                GSPLCD_SetBrightness(2, 3);
+            }
+        }
+        scrPower = ScrPower::On;
+    };
+
+    auto screenIdle = [&]() {
+        if (screenOffMode) {
+            GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
+            scrPower = ScrPower::Off;
+        } else if (scrPower == ScrPower::On) {
+            // Guardar el brillo actual si la consola lo permite (New 3DS).
+            u32 b = 0;
+            savedBrightness =
+                (R_SUCCEEDED(GSPLCD_GetBrightness(1, &b)) && b >= 0x10 && b <= 0xAC)
+                ? b : 0;
+            // Atenuar ambas pantallas al minimo del backlight (raw 0x10).
+            GSPLCD_SetBrightnessRaw(1, 0x10);
+            GSPLCD_SetBrightnessRaw(2, 0x10);
+            scrPower = ScrPower::Dim;
+        }
+    };
+
+    // El sleep timer cuenta frames a 60fps; las ramas de bajo consumo duermen
+    // mas por vuelta, asi que descuentan el equivalente en frames.
+    int framesPerIter = 1;
+
+    // Render a settings.fps: la logica/input sigue a 60Hz, pero solo se
+    // dibuja 1 de cada N vueltas (la GPU y el compositor descansan el resto).
+    int renderPhase = 0;
+
+    // -----------------------------------------------------------------------
     // BUCLE PRINCIPAL
     // -----------------------------------------------------------------------
     while (aptMainLoop()) {
@@ -853,18 +959,24 @@ int main() {
         u32 kDown = hidKeysDown();
         u32 kHeld = hidKeysHeld();
 
-        if ((kDown & KEY_START) && !inThemeEditor) break;
+        // Con la pantalla apagada por inactividad, START solo despierta (el
+        // wake consume el input mas abajo); no debe cerrar la app a ciegas.
+        if ((kDown & KEY_START) && !inThemeEditor && scrPower != ScrPower::Off) break;
 
         // ---- Sleep timer: cuenta atras cada frame (cualquier pestaña / tapa) ----
         // Al llegar a 0 pausa el audio. Se ejecuta antes del manejo de tapa para
         // que siga contando aunque la consola este cerrada reproduciendo.
+        // framesPerIter compensa las ramas de bajo consumo, que duermen
+        // 100/200ms por vuelta en lugar de 1 frame (16.6ms).
         if (sleepFrames > 0) {
-            sleepFrames--;
-            if (sleepFrames == 0) {
+            sleepFrames -= framesPerIter;
+            if (sleepFrames <= 0) {
+                sleepFrames = 0;
                 sleepMins = 0;
                 if (audioOk && !audio.isPaused()) audio.togglePause();
             }
         }
+        framesPerIter = 1;
         topStatus.sleepRemainMin = (sleepFrames > 0) ? (sleepFrames + 3599) / 3600 : 0;
 
         // ---- L/R: anterior/siguiente incluso con tapa cerrada ----
@@ -887,6 +999,13 @@ int main() {
         bool lidClosed = (shellState == 0);
 
         if (lidClosed) {
+            prevLidClosed = true;
+            // Ahorro con tapa cerrada (pantalla apagada): aparcar los hilos de
+            // metadatos y duraciones para que la SD deje de trabajar en el bolsillo.
+            // Se reactivan al abrir la tapa, continuando desde donde se quedaron.
+            g_metaJob.paused.store(true);
+            g_durJob.paused.store(true);
+
             bool hp = checkHeadphone();
 
             // Caso 1: tapa cerrada + sin auriculares → pausar
@@ -918,6 +1037,7 @@ int main() {
             if (!playingNow && !hp) {
                 setSleepAllowed(true);            // la consola se suspende sola via APT
                 g_metaJob.audioPlaying.store(false);
+                framesPerIter = 6;                // 100ms ≈ 6 frames
                 svcSleepThread(100 * 1000000LL);  // cede mientras APT procesa el sleep
                 continue;
             }
@@ -945,16 +1065,115 @@ int main() {
                 nextPreloaded = false;
             }
             g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
-            refreshCover(); pollDurations(); pollMeta();
-            svcSleepThread(50 * 1000000LL);
+            // No refrescar caratulas con la pantalla apagada: nadie las ve y el
+            // decode gasta CPU + SD. Se vuelven a cargar al abrir la tapa (la rama
+            // de tapa abierta llama a refreshCover y detecta el cambio de pista).
+            pollDurations(); pollMeta();
+            framesPerIter = 12;                   // 200ms ≈ 12 frames
+            svcSleepThread(200 * 1000000LL);
             continue;
+        }
+
+        // ---- Tapa recien abierta: despertar la pantalla ----
+        // El timeout de inactividad arranca de cero al abrir.
+        if (prevLidClosed) {
+            prevLidClosed = false;
+            screenWake();
+            idleFrames = 0;
+        }
+
+        // ---- Pantalla apagada por inactividad (tapa abierta) ----
+        // Mismo regimen de ahorro que la tapa cerrada: sin render, clock bajo,
+        // hilos de SD aparcados. Cualquier boton o toque (salvo L/R, que son
+        // controles "a ciegas" de pista) despierta y se consume como input.
+        if (scrPower == ScrPower::Off) {
+            u32 wakeKeys = (kDown | kHeld) & ~(u32)(KEY_L | KEY_R);
+            if (wakeKeys) {
+                screenWake();
+                idleFrames  = 0;
+                wakeRelease = true;   // ignorar input hasta que se suelte
+                g_metaJob.paused.store(false);
+                g_durJob.paused.store(false);
+                continue;   // el input que despierta no ejecuta acciones de UI
+            }
+            setSpeedup(false);
+            g_metaJob.paused.store(true);
+            g_durJob.paused.store(true);
+
+            // Auriculares: casos 4/5 (igual que con la tapa abierta normal)
+            bool hp = checkHeadphone();
+            if (topStatus.headphone && !hp && audioOk && !audio.isPaused())
+                audio.togglePause();
+            if (!topStatus.headphone && hp && audioOk && audio.isPaused() && resumeOnHeadphone)
+                audio.togglePause();
+            topStatus.headphone = hp;
+
+            // Avanzar pista si termino + gapless (igual que tapa cerrada)
+            if (audioOk && audio.finished()) {
+                audio.clearFinished();
+                const Track* t = pl.next();
+                if (t) audio.play(t->path);
+            }
+            if (audioOk && audio.hasTrack()) {
+                double dur = audio.durationSeconds(), pos = audio.positionSeconds();
+                if (dur > 0.0 && (dur - pos) < 5.0 && !nextPreloaded) {
+                    const Track* nxt = pl.peekNext();
+                    if (nxt) audio.setNext(nxt->path);
+                    nextPreloaded = true;
+                }
+            }
+            if (audioOk && audio.trackSwitched()) {
+                audio.clearTrackSwitched();
+                pl.next();
+                nextPreloaded = false;
+            }
+            g_metaJob.audioPlaying.store(audioOk && audio.hasTrack() && !audio.isPaused());
+            pollDurations(); pollMeta();
+            framesPerIter = 6;                    // 100ms ≈ 6 frames
+            svcSleepThread(100 * 1000000LL);
+            continue;
+        }
+
+        // ---- Tras despertar: esperar a que se suelte el boton/toque ----
+        // Si no, el toque que desperto la pantalla ejecutaria una accion de
+        // UI en los frames siguientes (tap fantasma sobre lo que hubiera).
+        if (wakeRelease) {
+            if ((kDown | kHeld) == 0) {
+                wakeRelease = false;
+            } else {
+                gspWaitForVBlank();
+                continue;
+            }
         }
 
         // ---- Tapa abierta: restaurar clock alto y bloquear el sleep ----
         // Tras volver de un sleep real (o en uso normal) recuperar el modo rapido
-        // para fluidez de UI y evitar que la consola se duerma reproduciendo.
-        setSpeedup(true);
+        // (si el usuario lo tiene activado) y evitar que la consola se duerma
+        // reproduciendo.
+        setSpeedup(speedupEnabled);
         setSleepAllowed(false);
+
+        // Reactivar los hilos de metadatos/duraciones aparcados con la tapa cerrada.
+        // Continuan desde donde se quedaron (queue y nextIndex se conservan), asi
+        // que los datos no cacheados se rellenan al volver a abrir.
+        g_metaJob.paused.store(false);
+        g_durJob.paused.store(false);
+
+        // ---- Timeout de pantalla: contar inactividad ----
+        // Cualquier boton mantenido o toque cuenta como actividad. Al agotar
+        // el tiempo se atenua (Dim) o se apaga (Off) segun el ajuste.
+        if (screenTimeoutSec > 0) {
+            if ((kDown | kHeld) != 0) {
+                if (scrPower == ScrPower::Dim) screenWake();
+                idleFrames = 0;
+            } else if (scrPower == ScrPower::On &&
+                       ++idleFrames >= screenTimeoutSec * 60) {
+                screenIdle();
+                idleFrames = 0;
+            }
+        } else if (scrPower != ScrPower::On) {
+            screenWake();   // el usuario acaba de poner "Nunca"
+        }
 
         // ---- Tapa abierta: sondeo de auriculares cada 30 frames ----
         if (++hpTimer >= 30) {
@@ -1381,16 +1600,37 @@ int main() {
         }
 
         else if (activeTab == TAB_SETTINGS) {
-            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos, audio.eqPreset() };
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos,
+                                     audio.eqPreset(),
+                                     screenTimeoutSec, screenOffMode, wifiOff, speedupEnabled,
+                                     renderFps, pixelCover };
 
             TabSettingsResult res = uiTabSettingsUpdate(
                 tabSettings, curSettings, kDown, touch,
                 tJustPressed, tJustReleased, touchActive);
 
             if (res.settingsChanged) {
+                bool wifiWasOff   = wifiOff;
                 showFilename      = res.newSettings.showFilename;
                 resumeOnHeadphone = res.newSettings.resumeOnHeadphone;
                 savePlaybackPos   = res.newSettings.savePlaybackPos;
+                screenTimeoutSec  = res.newSettings.screenTimeoutSec;
+                screenOffMode     = res.newSettings.screenOffMode;
+                wifiOff           = res.newSettings.wifiOff;
+                speedupEnabled    = res.newSettings.speedupEnabled;
+                renderFps         = res.newSettings.renderFps;
+                int pixelWas      = pixelCover;
+                pixelCover        = res.newSettings.pixelCover;
+                // Aplicar el cambio de WiFi al momento (el de speedup lo aplica
+                // setSpeedup(speedupEnabled) en la siguiente vuelta del bucle).
+                if (wifiOff != wifiWasOff) setWifiEnabled(!wifiOff);
+                // Caratula pixelada: avisar al hilo y re-decodificar la
+                // caratula actual con el nuevo modo, para verlo al instante.
+                if (pixelCover != pixelWas) {
+                    g_coverJob.pixelSize.store(pixelCover);
+                    coverForPath.clear();
+                    refreshCover();
+                }
                 // Reescribir theme.cfg preservando las lineas NO-settings
                 // (colores/layout, que gestiona el editor) y actualizando las
                 // settings. Evita los duplicados que generaba el append.
@@ -1413,6 +1653,12 @@ int main() {
                     fprintf(fw, "settings.show_filename = %d\n",       showFilename ? 1 : 0);
                     fprintf(fw, "settings.resume_on_headphone = %d\n", resumeOnHeadphone ? 1 : 0);
                     fprintf(fw, "settings.save_playback_pos = %d\n",   savePlaybackPos ? 1 : 0);
+                    fprintf(fw, "settings.screen_timeout = %d\n",      screenTimeoutSec);
+                    fprintf(fw, "settings.screen_off_mode = %d\n",     screenOffMode ? 1 : 0);
+                    fprintf(fw, "settings.wifi_off = %d\n",            wifiOff ? 1 : 0);
+                    fprintf(fw, "settings.speedup = %d\n",             speedupEnabled ? 1 : 0);
+                    fprintf(fw, "settings.fps = %d\n",                 renderFps);
+                    fprintf(fw, "settings.pixel_cover = %d\n",         pixelCover);
                     fclose(fw);
                 }
             }
@@ -1430,8 +1676,19 @@ int main() {
 
 
         // ================================================================
-        // DIBUJO
+        // DIBUJO — a settings.fps (15/20/30/60): solo se dibuja 1 de cada
+        // "renderDiv" vueltas. La logica e input de arriba siguen corriendo
+        // a 60Hz, asi que el scroll y los botones responden igual; la GPU
+        // trabaja menos cuanto mas bajo el fps.
         // ================================================================
+        int renderDiv = (renderFps >= 60) ? 1
+                      : (renderFps >= 30) ? 2
+                      : (renderFps >= 20) ? 3 : 4;
+        renderPhase = (renderPhase + 1) % renderDiv;
+        if (renderPhase != 0) {
+            gspWaitForVBlank();   // mantener el ritmo de 60Hz sin dibujar
+            continue;
+        }
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         pollCover();   // seguro hacerlo aqui: GPU ya termino el frame anterior
 
@@ -1485,7 +1742,10 @@ int main() {
                                songLikedCache, showFilename, clock);
         }
         else if (activeTab == TAB_SETTINGS) {
-            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos, audio.eqPreset() };
+            AppSettings curSettings{ showFilename, resumeOnHeadphone, savePlaybackPos,
+                                     audio.eqPreset(),
+                                     screenTimeoutSec, screenOffMode, wifiOff, speedupEnabled,
+                                     renderFps, pixelCover };
             uiTabSettingsDraw(textBuf, tabSettings, setColors,
                               curSettings, audio.eqPreset());
         }
@@ -1529,6 +1789,8 @@ int main() {
     audio.exit();
     mpg123_exit();
     dspExit();
+    screenWake();   // restaurar brillo/retroiluminacion si se sale atenuado
+    gspLcdExit();
     mcuHwcExit();
     ptmuExit();
     aptSetSleepAllowed(true);

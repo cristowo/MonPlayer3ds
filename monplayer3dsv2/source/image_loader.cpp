@@ -63,13 +63,15 @@ void LoadedImage::free() {
 }
 
 // Construye el C2D_Image a partir de pixeles RGBA lineales ya decodificados.
-static LoadedImage buildImage(const u32* rgba, u32 w, u32 h) {
+// nearest=true: muestreo nearest-neighbor (pixeles nitidos al escalar).
+static LoadedImage buildImage(const u32* rgba, u32 w, u32 h, bool nearest = false) {
     LoadedImage out;
     u32 texW = nextPow2(w), texH = nextPow2(h);
 
     C3D_Tex* tex = new C3D_Tex();
     if (!C3D_TexInit(tex, texW, texH, GPU_RGBA8)) { delete tex; return out; }
-    C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+    GPU_TEXTURE_FILTER_PARAM filt = nearest ? GPU_NEAREST : GPU_LINEAR;
+    C3D_TexSetFilter(tex, filt, filt);
 
     // Buffer tiled temporal.
     std::vector<u32> tiled((size_t)texW * texH, 0);
@@ -328,9 +330,47 @@ DecodedPixels decodeImageToPixels(const unsigned char* data, size_t size,
 
 // --- Fase 2: subir pixeles a GPU (hilo principal) ---
 
-LoadedImage uploadPixelsToGpu(const DecodedPixels& px) {
+LoadedImage uploadPixelsToGpu(const DecodedPixels& px, bool nearestFilter) {
     if (!px.ok || px.rgba.empty()) return LoadedImage{};
-    return buildImage(px.rgba.data(), px.w, px.h);
+    return buildImage(px.rgba.data(), px.w, px.h, nearestFilter);
+}
+
+// --- Reduccion por promedio de areas (box filter) ---
+// Cada pixel destino promedia el bloque de pixeles fuente que cubre, asi la
+// miniatura conserva el color "real" de la zona (point-sampling meteria ruido).
+void downscalePixels(DecodedPixels& px, unsigned targetSize) {
+    if (!px.ok || px.rgba.empty() || targetSize == 0) return;
+    unsigned maxSide = px.w > px.h ? px.w : px.h;
+    if (maxSide <= targetSize) return;   // ya es igual o mas pequena
+
+    float f = (float)targetSize / (float)maxSide;
+    unsigned ow = (unsigned)(px.w * f + 0.5f); if (ow == 0) ow = 1;
+    unsigned oh = (unsigned)(px.h * f + 0.5f); if (oh == 0) oh = 1;
+
+    std::vector<u32> out((size_t)ow * oh);
+    for (unsigned dy = 0; dy < oh; ++dy) {
+        unsigned y0 = dy * px.h / oh;
+        unsigned y1 = (dy + 1) * px.h / oh; if (y1 <= y0) y1 = y0 + 1;
+        for (unsigned dx = 0; dx < ow; ++dx) {
+            unsigned x0 = dx * px.w / ow;
+            unsigned x1 = (dx + 1) * px.w / ow; if (x1 <= x0) x1 = x0 + 1;
+            u32 rs = 0, gs = 0, bs = 0, as = 0, n = 0;
+            for (unsigned sy = y0; sy < y1; ++sy)
+                for (unsigned sx = x0; sx < x1; ++sx) {
+                    u32 p = px.rgba[(size_t)sy * px.w + sx];
+                    rs +=  p        & 0xFF;
+                    gs += (p >> 8)  & 0xFF;
+                    bs += (p >> 16) & 0xFF;
+                    as += (p >> 24) & 0xFF;
+                    ++n;
+                }
+            out[(size_t)dy * ow + dx] =
+                (rs/n) | ((gs/n) << 8) | ((bs/n) << 16) | ((as/n) << 24);
+        }
+    }
+    px.rgba.swap(out);
+    px.w = ow;
+    px.h = oh;
 }
 
 static bool insideRoundRect(float x, float y, float w, float h, float rad) {

@@ -60,7 +60,14 @@ DecodedPixels decodeImageToPixels(const unsigned char* data, size_t size,
                                   unsigned targetSize = 0);
 
 // Fase 2 (hilo principal): sube los pixeles a una textura GPU.
-LoadedImage uploadPixelsToGpu(const DecodedPixels& px);
+// nearestFilter=true dibuja con muestreo nearest-neighbor (sin suavizado):
+// al escalar una imagen pequena se ven los pixeles nitidos (estilo pixel art).
+LoadedImage uploadPixelsToGpu(const DecodedPixels& px, bool nearestFilter = false);
+
+// Reduce la imagen a targetSize px (lado mayor) promediando areas (box
+// filter). Para el modo "caratula pixelada": reducir aqui y escalar luego
+// en GPU con nearest da pixeles limpios y sin ruido.
+void downscalePixels(DecodedPixels& px, unsigned targetSize);
 
 // Recorta esquinas con radio en pixeles (alpha=0 fuera del rect redondeado).
 void applyRoundCornerMask(DecodedPixels& px, float cornerRadiusPx);

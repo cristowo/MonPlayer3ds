@@ -27,6 +27,15 @@ struct AppSettings {
     bool resumeOnHeadphone  = false;  // settings.resume_on_headphone
     bool savePlaybackPos    = false;  // settings.save_playback_pos
     int  eqPreset           = 0;      // 0-5 (igual que AudioEngine::eqPreset)
+    // Energia
+    int  screenTimeoutSec   = 60;     // settings.screen_timeout (0 = nunca)
+    bool screenOffMode      = true;   // settings.screen_off_mode (1=apagar, 0=atenuar)
+    bool wifiOff            = true;   // settings.wifi_off (apagar WiFi al iniciar)
+    bool speedupEnabled     = true;   // settings.speedup (New 3DS 804MHz)
+    int  renderFps          = 15;     // settings.fps (15/20/30/60)
+    // Apariencia
+    int  pixelCover         = 0;      // settings.pixel_cover: 0=off, o lado en px
+                                      // de la caratula pixelada (60/45/30)
 };
 
 // Estado interno de la pestaña.

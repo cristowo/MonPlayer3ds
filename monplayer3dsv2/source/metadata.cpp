@@ -324,6 +324,32 @@ static std::string demojibake(std::string s) {
     return s;
 }
 
+std::string repairFf00Name(const std::string& s) {
+    const unsigned char* p = (const unsigned char*)s.data();
+    size_t len = s.size(), i = 0;
+    std::string bytes;
+    bytes.reserve(len);
+    bool any = false;
+    while (i < len) {
+        uint32_t cp = utf8Next(p, len, i);
+        if (cp < 0x80) {
+            bytes += (char)cp;
+        } else if (cp >= 0xFF80 && cp <= 0xFFFF) {
+            // Unidad 0xFF00+byte: recuperar el byte UTF-8 original.
+            bytes += (char)(cp - 0xFF00);
+            any = true;
+        } else {
+            return "";   // contiene otros caracteres: no es este patron
+        }
+    }
+    if (!any) return "";
+    // Los bytes recuperados deben formar UTF-8 valido ("ó" = C3 B3, etc.);
+    // si no, era otra cosa y no se toca.
+    if (!isValidUtf8((const unsigned char*)bytes.data(), bytes.size()))
+        return "";
+    return bytes;
+}
+
 // Precompone acentos combinantes (texto NFD, tipico de archivos creados en
 // macOS): "a" + U+0301 (CC 81 en UTF-8) → "á". La fuente de la 3DS no tiene
 // marcas combinantes y las pintaria como un acento suelto junto a la letra.

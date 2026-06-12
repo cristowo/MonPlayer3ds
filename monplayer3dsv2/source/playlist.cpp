@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <unordered_map>
 #include <functional>
+#include <set>
 #include <sys/stat.h>
 
 // -----------------------------------------------------------------------
@@ -131,6 +132,38 @@ bool Playlist::load(const std::string& folderName) {
                     // Subcarpeta: recursion
                     scanDir(fullPath, relPrefix.empty() ? fn : relPrefix + "/" + fn);
                 } else {
+                    // Nombres corruptos por descargadores (bytes UTF-8 como
+                    // unidades U+FF00+byte, p.ej. "Adiￃﾳs"): el FS los lista
+                    // pero no puede abrirlos. Se intenta renombrar al nombre
+                    // correcto UNA vez por archivo y sesion (en la practica el
+                    // FS tampoco puede renombrarlos — hay que arreglarlos en
+                    // el PC con la SD montada — pero el intento es gratis y
+                    // evitamos reintentar/llenar el log en cada recarga).
+                    {
+                        static std::set<std::string> attempted;
+                        std::string fixedFn = repairFf00Name(fn);
+                        if (!fixedFn.empty() && fixedFn != fn &&
+                            attempted.insert(fullPath).second) {
+                            std::string fixedPath = absDir + "/" + fixedFn;
+                            bool renamed =
+                                (::rename(fullPath.c_str(), fixedPath.c_str()) == 0);
+                            FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                            if (lf) {
+                                fprintf(lf, "scan: %s nombre roto: %s -> %s\n",
+                                        renamed ? "reparado" : "NO se pudo reparar"
+                                                  " (arreglar en el PC)",
+                                        fullPath.c_str(), fixedFn.c_str());
+                                fclose(lf);
+                            }
+                            if (renamed) {
+                                fn       = fixedFn;
+                                fullPath = fixedPath;
+                            }
+                        }
+                        // Si ya se intento esta sesion, se sigue tal cual
+                        // (la pista quedara listada aunque no pueda sonar).
+                    }
+
                     if (relPrefix.empty() && strcasecmp(fn.c_str(), "icon.png") == 0) {
                         iconPath_ = fullPath;
                         continue;

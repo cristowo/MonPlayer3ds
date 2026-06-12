@@ -50,3 +50,10 @@ std::vector<uint8_t> readCoverFast(const std::string& path);
 // guardan UTF-8 mintiendo en el encoding) y para archivos .lrc en ANSI.
 // Sin esto, una "é" Latin-1 (0xE9) es UTF-8 invalido y se pinta como "?".
 std::string textToUtf8(const std::string& s);
+
+// Repara nombres de archivo corruptos por ciertos descargadores, que
+// escriben cada BYTE UTF-8 del nombre como una unidad UTF-16 0xFF00+byte:
+// "Adiós" acaba en disco como "Adiￃﾳs" (U+FFC3 U+FFB3 = bytes C3 B3 de "ó").
+// El FS del 3DS lista esos nombres pero NO puede abrirlos. Devuelve el
+// nombre corregido, o "" si el patron no aplica a este nombre.
+std::string repairFf00Name(const std::string& s);

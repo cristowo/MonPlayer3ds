@@ -144,12 +144,18 @@ bool Playlist::load(const std::string& folderName) {
                     std::string cacheKey = relPrefix.empty() ? fn : relPrefix + "/" + fn;
                     auto it = cache.find(cacheKey);
 
-                    if (it != cache.end()) {
-                        // textToUtf8 sanea textos de caches viejas escritas
-                        // antes del fix de encoding (tildes Latin-1 -> "?").
-                        it->second.title  = textToUtf8(it->second.title);
-                        it->second.artist = textToUtf8(it->second.artist);
-                        it->second.album  = textToUtf8(it->second.album);
+                    // Entrada de cache fiable solo si sus textos ya estan
+                    // normalizados (UTF-8 valido, sin mojibake ni acentos
+                    // descompuestos). Las caches escritas con bugs antiguos
+                    // de encoding NO se reparan en sitio (hay bytes perdidos
+                    // irrecuperables): se descartan y la pista se re-escanea
+                    // del tag original, que ahora sale limpio.
+                    bool cacheOk = (it != cache.end()) &&
+                        textToUtf8(it->second.title)  == it->second.title &&
+                        textToUtf8(it->second.artist) == it->second.artist &&
+                        textToUtf8(it->second.album)  == it->second.album;
+
+                    if (cacheOk) {
                         // Cache hit por nombre: confiar sin stat (clave para un
                         // arranque rapido — stat es lento en la FAT del 3DS).
                         // Agregar/eliminar canciones se detecta igual via readdir;
@@ -164,12 +170,24 @@ bool Playlist::load(const std::string& folderName) {
                         t.replayGainDb = it->second.replayGainDb;
                         t.metaCached   = true;
                     } else {
-                        // Archivo nuevo (no cacheado): stat para size/mtime y se
-                        // escaneara su metadata en segundo plano.
+                        // Archivo nuevo (o cache descartada): stat para size/mtime
+                        // y se escaneara su metadata en segundo plano.
                         struct stat st;
                         if (stat(fullPath.c_str(), &st) == 0) {
                             t.mtime = (uint32_t)st.st_mtime;
                             t.fsize = (uint32_t)st.st_size;
+                        } else {
+                            // stat fallo: la ruta no es accesible tal cual.
+                            // Registrar el nombre en hex para diagnosticar
+                            // problemas de encoding del nombre de archivo.
+                            FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                            if (lf) {
+                                fprintf(lf, "scan: stat fallo: %s\n  bytes:", fullPath.c_str());
+                                for (size_t bi = 0; bi < fn.size(); ++bi)
+                                    fprintf(lf, " %02X", (unsigned char)fn[bi]);
+                                fprintf(lf, "\n");
+                                fclose(lf);
+                            }
                         }
                         t.title = t.filename;
                     }

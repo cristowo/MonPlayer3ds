@@ -188,15 +188,42 @@ static void trimInPlace(std::string& s) {
     if (a > 0 || b < s.size()) s = s.substr(a, b - a);
 }
 
-// Quita bytes nulos y bytes sueltos al final de secuencias UTF-8.
+// Quita del final SOLO una secuencia UTF-8 incompleta (p. ej. un texto
+// cortado a mitad de caracter por el limite de 30 bytes de ID3v1).
+// OJO: la version anterior quitaba los bytes de continuacion aunque el
+// caracter estuviera COMPLETO, dejando el byte lider suelto: cualquier
+// texto acabado en tilde/ñ ("...de mí") quedaba invalido y luego se
+// mostraba como mojibake ("...de mÃ"). Este era el bug de fondo.
+static void stripIncompleteUtf8Tail(std::string& s) {
+    if (s.empty()) return;
+    size_t k = 0;   // bytes de continuacion al final
+    while (k < s.size() && ((unsigned char)s[s.size()-1-k] & 0xC0) == 0x80) ++k;
+    if (k >= s.size()) { s.clear(); return; }   // todo continuaciones: basura
+    unsigned char lead = (unsigned char)s[s.size()-1-k];
+    size_t expect;
+    if      (lead < 0x80)           expect = 0;  // ASCII
+    else if ((lead & 0xE0) == 0xC0) expect = 1;
+    else if ((lead & 0xF0) == 0xE0) expect = 2;
+    else if ((lead & 0xF8) == 0xF0) expect = 3;
+    else { s.resize(s.size() - 1 - k); return; } // byte invalido: quitar todo
+    if (expect == 0) {
+        // Ultimo caracter completo es ASCII; continuaciones sueltas detras.
+        if (k > 0) s.resize(s.size() - k);
+    } else if (k != expect) {
+        // Secuencia incompleta (o con sobra): quitar lider + continuaciones.
+        s.resize(s.size() - 1 - k);
+    }
+    // k == expect: el caracter final esta completo — NO tocar.
+}
+
+// Quita bytes nulos y secuencias UTF-8 incompletas al final.
 static std::string cleanMetaText(std::string s) {
     std::string out;
     out.reserve(s.size());
     for (unsigned char c : s) {
         if (c != 0) out += (char)c;
     }
-    while (!out.empty() && ((unsigned char)out.back() & 0xC0) == 0x80)
-        out.pop_back();
+    stripIncompleteUtf8Tail(out);
     trimInPlace(out);
     return out;
 }
@@ -241,6 +268,60 @@ static void appendUtf8(std::string& out, uint32_t cp) {
         out += (char)(0x80 | ((cp >> 6) & 0x3F));
         out += (char)(0x80 | (cp & 0x3F));
     }
+}
+
+// Decodifica el siguiente caracter UTF-8 (solo se llama sobre UTF-8 ya
+// validado). Avanza i. Secuencias de 4 bytes devuelven >0xFFFF (no CP1252).
+static uint32_t utf8Next(const unsigned char* p, size_t len, size_t& i) {
+    unsigned char c = p[i];
+    if (c < 0x80) { ++i; return c; }
+    if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+        uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[i+1] & 0x3F);
+        i += 2; return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+        uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                      ((uint32_t)(p[i+1] & 0x3F) << 6) |
+                      (uint32_t)(p[i+2] & 0x3F);
+        i += 3; return cp;
+    }
+    i += 4;            // secuencia de 4 bytes: codepoint fuera de CP1252
+    return 0x110000;
+}
+
+// Byte CP1252 que produce ese codepoint, o -1 si no es representable.
+static int cp1252Byte(uint32_t cp) {
+    if (cp < 0x80) return (int)cp;
+    if (cp >= 0xA0 && cp <= 0xFF) return (int)cp;
+    for (int k = 0; k < 32; ++k)
+        if (kCp1252High[k] == cp) return 0x80 + k;
+    return -1;
+}
+
+// Deshace el mojibake clasico: texto UTF-8 que en algun momento se volvio a
+// convertir como si fuera Latin-1/CP1252 y quedo guardado asi (en el tag del
+// archivo o en una cache vieja): "Háblate" → "HÃ¡blate". Heuristica segura:
+// se mapean los codepoints a bytes CP1252 y SOLO si el resultado vuelve a
+// ser UTF-8 valido con algun multibyte se acepta (un texto legitimo con
+// tildes no cumple eso: "Há..." → bytes 48 E1... que no son UTF-8 valido).
+static std::string demojibake(std::string s) {
+    for (int pass = 0; pass < 4; ++pass) {   // hasta deshacer corrupcion multiple
+        const unsigned char* p = (const unsigned char*)s.data();
+        size_t len = s.size(), i = 0;
+        std::string bytes;
+        bytes.reserve(len);
+        bool anyHigh = false, decodable = true;
+        while (i < len) {
+            int b = cp1252Byte(utf8Next(p, len, i));
+            if (b < 0) { decodable = false; break; }
+            if (b >= 0x80) anyHigh = true;
+            bytes += (char)b;
+        }
+        if (!decodable || !anyHigh) break;
+        if (!isValidUtf8((const unsigned char*)bytes.data(), bytes.size())) break;
+        s = std::move(bytes);
+    }
+    return s;
 }
 
 // Precompone acentos combinantes (texto NFD, tipico de archivos creados en
@@ -295,7 +376,7 @@ std::string textToUtf8(const std::string& s) {
     for (size_t i = 0; i < len; ++i)
         if (p[i] >= 0x80) { ascii = false; break; }
     if (ascii) return s;
-    if (isValidUtf8(p, len)) return precomposeLatin(s);
+    if (isValidUtf8(p, len)) return precomposeLatin(demojibake(s));
     // No es UTF-8: interpretar como Windows-1252 (superset practico de
     // Latin-1: las tildes coinciden y 0x80-0x9F son puntuacion real).
     std::string out;
@@ -606,9 +687,11 @@ static void splitFilenameArtistTitle(const std::string& stem,
 }
 
 void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem) {
-    meta.title  = cleanMetaText(std::move(meta.title));
-    meta.artist = cleanMetaText(std::move(meta.artist));
-    meta.album  = cleanMetaText(std::move(meta.album));
+    // textToUtf8 al final: deja los textos "estables" (UTF-8 valido, sin
+    // mojibake ni acentos descompuestos) tal cual se persisten en cache.
+    meta.title  = textToUtf8(cleanMetaText(std::move(meta.title)));
+    meta.artist = textToUtf8(cleanMetaText(std::move(meta.artist)));
+    meta.album  = textToUtf8(cleanMetaText(std::move(meta.album)));
 
     if (meta.title.empty())
         meta.title = filenameStem;

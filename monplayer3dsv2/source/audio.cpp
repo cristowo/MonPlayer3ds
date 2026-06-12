@@ -805,6 +805,13 @@ void AudioEngine::run() {
                     impl->waveBufs[i].status = NDSP_WBUF_DONE;
             } else {
                 hasTrack_.store(false);
+                // Diagnostico: no se pudo abrir el archivo (ruta inaccesible,
+                // encoding del nombre, o formato no reconocido).
+                FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                if (lf) {
+                    fprintf(lf, "audio: no se pudo abrir: %s\n", path.c_str());
+                    fclose(lf);
+                }
             }
         }
 

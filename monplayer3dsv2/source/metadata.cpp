@@ -1,4 +1,5 @@
 #include "metadata.h"
+#include <3ds.h>
 #include <mpg123.h>
 
 #if __has_include(<tremor/ivorbisfile.h>)
@@ -20,6 +21,15 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+
+// ------------------------------------------------------------------
+// Lock recursivo global que serializa TODO el acceso a la SD (ver metadata.h).
+// ------------------------------------------------------------------
+static RecursiveLock g_sdLock;
+static bool          g_sdLockReady = false;
+void sdLockInit()    { RecursiveLock_Init(&g_sdLock); g_sdLockReady = true; }
+void sdLockAcquire() { if (g_sdLockReady) RecursiveLock_Lock(&g_sdLock); }
+void sdLockRelease() { if (g_sdLockReady) RecursiveLock_Unlock(&g_sdLock); }
 
 // ------------------------------------------------------------------
 // Parser ID3v2 minimo para extraer SOLO la caratula (frame APIC/PIC).
@@ -52,6 +62,7 @@ static uint32_t be32(const uint8_t* p) {
 }
 
 std::vector<uint8_t> readCoverFast(const std::string& path) {
+    SdLockGuard _sd;
     FILE* f = pathFopen(path, "rb");
     if (!f) return {};
 
@@ -376,6 +387,7 @@ static bool pathNamesMatch(const std::string& a, const std::string& b) {
 }
 
 static std::string pathResolveViaReaddir(const std::string& path) {
+    SdLockGuard _sd;
     size_t slash = path.rfind('/');
     std::string dir  = (slash == std::string::npos) ? "." : path.substr(0, slash);
     std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
@@ -397,6 +409,7 @@ static std::string pathResolveViaReaddir(const std::string& path) {
 }
 
 FILE* pathFopen(const std::string& path, const char* mode) {
+    SdLockGuard _sd;
     FILE* f = fopen(path.c_str(), mode);
     if (f) return f;
 
@@ -416,6 +429,7 @@ FILE* pathFopen(const std::string& path, const char* mode) {
 }
 
 int pathStat(const std::string& path, struct stat* st) {
+    SdLockGuard _sd;
     if (stat(path.c_str(), st) == 0) return 0;
 
     size_t slash = path.rfind('/');
@@ -433,6 +447,7 @@ int pathStat(const std::string& path, struct stat* st) {
 }
 
 std::string pathResolve(const std::string& path) {
+    SdLockGuard _sd;
     struct stat st;
     if (stat(path.c_str(), &st) == 0) return path;
 
@@ -450,17 +465,23 @@ std::string pathResolve(const std::string& path) {
     return path;
 }
 
-static bool mpg123OpenPath(mpg123_handle* mh, const std::string& path) {
+// Abre el archivo y lo asocia al handle. Devuelve el fd, o -1 si fallo.
+// OJO: mpg123_close() NO cierra un fd pasado con mpg123_open_fd (solo cierra
+// streams que abrio la propia libreria): el caller DEBE hacer close(fd) tras
+// mpg123_close. No cerrarlo fugaba 1 descriptor por cancion escaneada y a los
+// ~16 la app entera se quedaba sin poder abrir archivos (ni reproducir, ni
+// leer metadata, ni escribir el log: parecia que "todo se buggeaba").
+static int mpg123OpenPath(mpg123_handle* mh, const std::string& path) {
     FILE* f = pathFopen(path, "rb");
-    if (!f) return false;
+    if (!f) return -1;
     int fd = dup(fileno(f));
     fclose(f);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     if (mpg123_open_fd(mh, fd) != MPG123_OK) {
         close(fd);
-        return false;
+        return -1;
     }
-    return true;
+    return fd;
 }
 
 // Precompone acentos combinantes (texto NFD, tipico de archivos creados en
@@ -716,6 +737,7 @@ static TrackMeta readId3Meta(const std::string& path);
 
 // Parser ID3v2 rapido: lee frames de texto del tag (sin mpg123_scan).
 TrackMeta readTrackMetaText(const std::string& path) {
+    SdLockGuard _sd;
 #ifdef HAVE_VORBIS
     if (pathEndsWith(path, ".ogg"))  return readOggMeta(path);
 #endif
@@ -856,6 +878,7 @@ void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem) {
 }
 
 int readTrackDurationSec(const std::string& path) {
+    SdLockGuard _sd;
     double dur = 0.0;
 
 #ifdef HAVE_VORBIS
@@ -881,10 +904,14 @@ int readTrackDurationSec(const std::string& path) {
         if (pf) {
             int fd = dup(fileno(pf));
             fclose(pf);
-            if (fd >= 0)
+            if (fd >= 0) {
                 of = op_fdopen(fd, path.c_str(), &err);
-            else
+                // op_fdopen fallido NO cierra el fd: hacerlo aqui o se fuga
+                // un descriptor por intento (mismo bug que mpg123_open_fd).
+                if (!of) close(fd);
+            } else {
                 err = -1;
+            }
         }
         if (of) {
             ogg_int64_t total = op_pcm_total(of, -1);
@@ -940,7 +967,12 @@ int readTrackDurationSec(const std::string& path) {
         }
     }
     // MP3: Xing/VBRI header (rapido, exacto para VBR) → mpg123_length → bitrate fallback
-    if (dur <= 0.0) {
+    // SOLO para .mp3: sin este filtro, un .ogg/.opus/.flac compilado sin su
+    // libreria caia aqui y mpg123 se ponia a buscar frames MP3 dentro de un
+    // archivo que no lo es — I/O largo reteniendo el lock de SD, que atascaba
+    // el escaneo de fondo y bloqueaba la reproduccion.
+    bool isMp3 = pathEndsWith(path, ".mp3");
+    if (dur <= 0.0 && isMp3) {
         // Intentar leer Xing o VBRI header sin abrir mpg123 (lectura de ~4KB).
         FILE* fmp = pathFopen(path, "rb");
         if (fmp) {
@@ -985,24 +1017,32 @@ int readTrackDurationSec(const std::string& path) {
             }
         }
     }
-    if (dur <= 0.0) {
+    if (dur <= 0.0 && isMp3) {
         int err2 = MPG123_OK;
         mpg123_handle* mh = mpg123_new(nullptr, &err2);
         if (mh) {
-            if (mpg123OpenPath(mh, path)) {
+            int fd = mpg123OpenPath(mh, path);
+            if (fd >= 0) {
                 long rate = 44100; int ch2 = 2, enc = 0;
                 if (mpg123_getformat(mh, &rate, &ch2, &enc) == MPG123_OK && rate > 0) {
                     off_t lenS = mpg123_length(mh);
                     if (lenS > 0) {
                         dur = (double)lenS / (double)rate;
                     } else {
-                        // VBR sin Xing: scan completo para precision maxima
-                        mpg123_scan(mh);
-                        lenS = mpg123_length(mh);
-                        if (lenS > 0) dur = (double)lenS / (double)rate;
+                        // VBR sin Xing/VBRI: NO escanear el archivo entero.
+                        // mpg123_scan lee TODO el MP3 (varios MB en la SD del
+                        // 3DS), retiene el lock de SD segundos y congela el
+                        // audio. Estimar por bitrate del primer frame y tamano
+                        // del archivo: aproximado para VBR puro, pero instantaneo.
+                        struct mpg123_frameinfo fi;
+                        struct stat st;
+                        if (mpg123_info(mh, &fi) == MPG123_OK && fi.bitrate > 0 &&
+                            pathStat(path, &st) == 0 && st.st_size > 0)
+                            dur = (double)st.st_size / ((double)fi.bitrate * 125.0);
                     }
                 }
                 mpg123_close(mh);
+                close(fd);
             }
             mpg123_delete(mh);
         }
@@ -1015,6 +1055,7 @@ int readTrackDurationSec(const std::string& path) {
 }
 
 TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
+    SdLockGuard _sd;
     TrackMeta meta = readTrackMetaText(path);
 
     int err = MPG123_OK;
@@ -1024,7 +1065,8 @@ TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
     if (loadCover)
         mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_PICTURE, 0.0);
 
-    if (!mpg123OpenPath(mh, path)) {
+    int fd = mpg123OpenPath(mh, path);
+    if (fd < 0) {
         mpg123_delete(mh);
         return meta;
     }
@@ -1076,6 +1118,7 @@ TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
     }
 
     mpg123_close(mh);
+    close(fd);
     mpg123_delete(mh);
     return meta;
 }

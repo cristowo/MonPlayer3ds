@@ -66,3 +66,25 @@ std::string repairFf00Name(const std::string& s);
 FILE* pathFopen(const std::string& path, const char* mode);
 int   pathStat(const std::string& path, struct stat* st);
 std::string pathResolve(const std::string& path);
+
+// --- Serializacion del acceso a la SD -------------------------------------
+// El FS de la 3DS (sdmc/FAT de devkitPro) se corrompe si varios hilos tocan
+// la tarjeta a la vez: bajo carga, un readdir concurrente con una lectura de
+// archivo puede devolver bytes basura en d_name. Eso disparaba el renombrado
+// automatico de playlist.cpp sobre archivos buenos, dejandolos con nombres
+// rotos en la SD (y sin poder reproducirse). Estas funciones serializan TODO
+// el acceso a la SD con un lock recursivo global: lecturas del decoder de
+// audio, escaneo de metadatos/duracion/caratula y enumeracion de directorios.
+// sdLockInit() debe llamarse UNA vez al arrancar, antes de tocar la SD.
+void sdLockInit();
+void sdLockAcquire();
+void sdLockRelease();
+
+// RAII para tomar/soltar el lock de SD. Recursivo: anidar guards en el mismo
+// hilo es seguro (p.ej. una funcion guardada que llama a pathFopen guardado).
+struct SdLockGuard {
+    SdLockGuard()  { sdLockAcquire(); }
+    ~SdLockGuard() { sdLockRelease(); }
+    SdLockGuard(const SdLockGuard&)            = delete;
+    SdLockGuard& operator=(const SdLockGuard&) = delete;
+};

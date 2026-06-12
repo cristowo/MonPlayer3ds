@@ -299,6 +299,7 @@ static void drawToast(C2D_TextBuf buf, const Toast& toast) {
 // -----------------------------------------------------------------------
 int main() {
     romfsInit();
+    sdLockInit();   // serializa el acceso a la SD entre todos los hilos
     gfxInitDefault();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
@@ -402,6 +403,7 @@ int main() {
     bool shuffle       = false;
     bool nextPreloaded = false;
     bool scanPending   = false;  // hay escaneo de fondo sin persistir en cache
+    int  metaAppliedSinceSave = 0; // resultados de escaneo aplicados sin guardar
     std::string lastGainPath;   // ultima ruta a la que se aplico ReplayGain
     // Cola de reproduccion: nº de canciones encoladas ("a continuacion") que
     // aun no han sonado. Solo sirve para apilar nuevas detras de las previas;
@@ -538,7 +540,19 @@ int main() {
             LightLock_Unlock(&g_durJob.lock);
             if (work) {
                 if (g_metaJob.audioPlaying.load()) svcSleepThread(40 * 1000000LL);
+                u64 t0 = osGetTime();
                 int sec = readTrackDurationSec(path);
+                u64 dtMs = osGetTime() - t0;
+                if (dtMs > 3000) {
+                    // Archivo que retuvo la SD mucho rato: dejar rastro para
+                    // diagnosticar escaneos atascados (que archivo y cuanto).
+                    FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                    if (lf) {
+                        fprintf(lf, "dur: lento (%llu ms): %s\n",
+                                (unsigned long long)dtMs, path.c_str());
+                        fclose(lf);
+                    }
+                }
                 LightLock_Lock(&g_durJob.lock);
                 if (gen == g_durJob.workGen) {
                     g_durJob.resultPath = path;
@@ -726,6 +740,7 @@ int main() {
             if (gen == g_durJob.workGen && sec > 0) {
                 pl.setDurationForPath(path, sec);
                 viewPl.setDurationForPath(path, sec);
+                ++metaAppliedSinceSave;
             }
         }
     };
@@ -744,6 +759,7 @@ int main() {
             if (gen == g_metaJob.workGen) {
                 pl.setMetaForPath(path, title, artist, album, rgain);
                 viewPl.setMetaForPath(path, title, artist, album, rgain);
+                ++metaAppliedSinceSave;
             }
         }
     };
@@ -794,7 +810,11 @@ int main() {
 
         if (!keepAudio) {
             pl.saveMetaCache();
-            haveMusic    = loadPE(pe, pl);
+            // viewPl acaba de escanear esta misma playlist: copiarla evita
+            // recorrer la carpeta entera otra vez (con playlists grandes la
+            // doble carga congelaba la UI y cortaba el audio).
+            pl           = viewPl;
+            haveMusic    = haveView;
             pl.setRepeat(Playlist::Repeat::All);
             playingPlIdx = (int)i;
             queuedPending = 0;
@@ -828,7 +848,8 @@ int main() {
                                       ? catalog.at((size_t)activePlIdx) : nullptr;
             if (!pe) return;
             pl.saveMetaCache();
-            haveMusic    = loadPE(pe, pl);
+            pl           = viewPl;   // ya escaneada en viewPl: no repetir escaneo
+            haveMusic    = haveView;
             pl.setRepeat(viewPl.repeat());
             pl.setShuffle(shuffle);
             playingPlIdx = activePlIdx;
@@ -1276,8 +1297,10 @@ int main() {
                 startViewDurationScan();
 
                 if (savePlaybackPos) {
-                    // Cargar tambien pl y restaurar reproduccion (en pausa).
-                    haveMusic    = loadPE(pe, pl);
+                    // Restaurar reproduccion (en pausa). viewPl ya escaneo la
+                    // carpeta: copiar en vez de re-escanear (arranque mas rapido).
+                    pl           = viewPl;
+                    haveMusic    = haveView;
                     playingPlIdx = i;
                     shuffle      = si.shuffle;
                     pl.setShuffle(shuffle);
@@ -1702,11 +1725,21 @@ int main() {
 
             if (!durIdle || !metaIdle) {
                 scanPending = true;          // hay trabajo en curso
+                // Guardado incremental cada N resultados: si la app se cierra
+                // a mitad del escaneo de una playlist grande, lo ya escaneado
+                // queda persistido y la proxima sesion retoma donde iba (antes
+                // se perdia todo y el escaneo lento se repetia en cada arranque).
+                if (metaAppliedSinceSave >= 30) {
+                    pl.saveMetaCache();
+                    viewPl.saveMetaCache();
+                    metaAppliedSinceSave = 0;
+                }
             } else if (scanPending) {
                 // El escaneo acaba de completarse: persistir y no repetir.
                 pl.saveMetaCache();
                 viewPl.saveMetaCache();
                 scanPending = false;
+                metaAppliedSinceSave = 0;
             }
         }
 

@@ -1,4 +1,5 @@
 #include "playlist_catalog.h"
+#include "metadata.h"   // SdLockGuard: serializa el acceso a la SD
 #include <dirent.h>
 #include <sys/stat.h>
 #include <algorithm>
@@ -28,6 +29,7 @@ static bool isM3UFile(const std::string& f) {
 // stat() es lento (varios ms), y aqui solo necesitamos saber el TIPO de cada
 // entrada, no sus metadatos. Esto acelera mucho el arranque.
 int PlaylistCatalog::countAudio(const std::string& dir) {
+    SdLockGuard _sd;
     DIR* d = opendir(dir.c_str());
     if (!d) return 0;
     int n = 0;
@@ -71,12 +73,17 @@ void PlaylistCatalog::clear() {
 }
 
 void PlaylistCatalog::refreshCounts() {
+    SdLockGuard _sd;
     const std::string base = "sdmc:/3ds/MonPlayer3ds/playlists";
     for (auto& e : entries_) {
         if (e.isFavorites) continue;  // gestionado externamente por FavoritesDB
         e.trackCount = countAudio(base + "/" + e.folder);
     }
-    // Eliminar entradas normales que ya no tienen canciones; nunca la de favoritos
+    // Eliminar entradas normales que ya no tienen canciones; nunca la de favoritos.
+    // Liberar el icono ANTES de borrar: PlaylistEntry no tiene destructor que
+    // libere la textura, asi que erase() a secas fugaba la C3D_Tex en GPU.
+    for (auto& e : entries_)
+        if (!e.isFavorites && e.trackCount == 0) e.icon.free();
     entries_.erase(
         std::remove_if(entries_.begin(), entries_.end(),
                        [](const PlaylistEntry& e){
@@ -92,6 +99,7 @@ void PlaylistCatalog::setFavoritesCount(int n) {
 
 bool PlaylistCatalog::scan() {
     clear();
+    SdLockGuard _sd;
     const std::string base = "sdmc:/3ds/MonPlayer3ds/playlists";
 
     DIR* d = opendir(base.c_str());

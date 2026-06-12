@@ -60,6 +60,7 @@ static float readF32(FILE* f) {
 static void loadMetaCache(const std::string& dir,
                           std::unordered_map<std::string,CachedMeta>& out,
                           std::vector<std::string>* orderOut = nullptr) {
+    SdLockGuard _sd;
     std::string path = dir + "/.metacache";
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return;
@@ -107,15 +108,42 @@ bool Playlist::load(const std::string& folderName) {
     std::vector<std::string> cacheOrder;
     loadMetaCache(dir, cache, &cacheOrder);
 
-    // Escaneo recursivo: recorre rootDir y subdirectorios
+    // Escaneo recursivo: recorre rootDir y subdirectorios.
+    // Cada directorio se LISTA bajo el lock de SD (asi un readdir nunca corre
+    // a la vez que una lectura de archivo de otro hilo, lo que corrompia los
+    // d_name), pero las entradas se PROCESAN fuera del lock: el hilo de audio
+    // puede leer entre medias y la musica no se corta al cargar playlists
+    // grandes (antes el lock se retenia durante todo el escaneo recursivo).
+    struct DirEntry { std::string name; bool isDir; };
     std::function<void(const std::string&, const std::string&)> scanDir =
         [&](const std::string& absDir, const std::string& relPrefix) {
-            DIR* d = opendir(absDir.c_str());
-            if (!d) return;
-            struct dirent* e;
-            while ((e = readdir(d)) != nullptr) {
-                std::string fn = e->d_name;
-                if (fn == "." || fn == "..") continue;
+            std::vector<DirEntry> items;
+            {
+                SdLockGuard _sd;
+                DIR* d = opendir(absDir.c_str());
+                if (!d) return;
+                struct dirent* e;
+                while ((e = readdir(d)) != nullptr) {
+                    std::string nm = e->d_name;
+                    if (nm == "." || nm == "..") continue;
+                    // Tipo via d_type para evitar stat en cada entrada.
+                    bool entIsDir;
+                    if (e->d_type == DT_DIR)      entIsDir = true;
+                    else if (e->d_type == DT_REG) entIsDir = false;
+                    else {
+                        // DT_UNKNOWN: algunos FS no rellenan d_type → stat
+                        struct stat st;
+                        if (pathStat(absDir + "/" + nm, &st) != 0) continue;
+                        entIsDir = S_ISDIR(st.st_mode);
+                    }
+                    items.push_back({std::move(nm), entIsDir});
+                }
+                closedir(d);
+            }
+
+            for (DirEntry& en : items) {
+                std::string fn = std::move(en.name);
+                bool isDir = en.isDir;
                 std::string fullPath = absDir + "/" + fn;
 
                 // Nombres corruptos por descargadores (bytes UTF-8 como
@@ -127,32 +155,39 @@ bool Playlist::load(const std::string& folderName) {
                     std::string fixedFn = repairFf00Name(fn);
                     if (!fixedFn.empty() && fixedFn != fn &&
                         attempted.insert(fullPath).second) {
+                        // Renombrado en disco SOLO como ultimo recurso. Antes se
+                        // renombraba siempre que repairFf00Name diera algo; bajo
+                        // carga, un readdir concurrente podia devolver d_name
+                        // corrupto y se renombraba un archivo BUENO a un nombre
+                        // roto en la SD (irrecuperable sin PC). Ahora:
+                        //  1) Si el archivo se abre tal cual (pathFopen ya prueba
+                        //     el nombre reparado), NO se toca el disco: la
+                        //     reproduccion usa pathResolve igual.
+                        //  2) Solo si es inaccesible Y el destino no existe ya,
+                        //     se intenta el rename.
+                        bool accessible = false;
+                        { FILE* tf = pathFopen(fullPath, "rb");
+                          if (tf) { fclose(tf); accessible = true; } }
                         std::string fixedPath = absDir + "/" + fixedFn;
-                        bool renamed =
-                            (::rename(fullPath.c_str(), fixedPath.c_str()) == 0);
-                        FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
-                        if (lf) {
-                            fprintf(lf, "scan: %s nombre roto: %s -> %s\n",
-                                    renamed ? "reparado" : "NO se pudo reparar"
-                                              " (arreglar en el PC)",
-                                    fullPath.c_str(), fixedFn.c_str());
-                            fclose(lf);
-                        }
-                        if (renamed) {
-                            fn       = fixedFn;
-                            fullPath = fixedPath;
+                        struct stat dstSt;
+                        bool dstExists = (pathStat(fixedPath, &dstSt) == 0);
+                        if (!accessible && !dstExists) {
+                            bool renamed =
+                                (::rename(fullPath.c_str(), fixedPath.c_str()) == 0);
+                            FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                            if (lf) {
+                                fprintf(lf, "scan: %s nombre roto: %s -> %s\n",
+                                        renamed ? "reparado" : "NO se pudo reparar"
+                                                  " (arreglar en el PC)",
+                                        fullPath.c_str(), fixedFn.c_str());
+                                fclose(lf);
+                            }
+                            if (renamed) {
+                                fn       = fixedFn;
+                                fullPath = fixedPath;
+                            }
                         }
                     }
-                }
-
-                // Tipo via d_type para evitar stat en entradas que no son audio.
-                bool isDir;
-                if (e->d_type == DT_DIR)      isDir = true;
-                else if (e->d_type == DT_REG) isDir = false;
-                else {
-                    struct stat st;
-                    if (pathStat(fullPath, &st) != 0) continue;
-                    isDir = S_ISDIR(st.st_mode);
                 }
 
                 if (isDir) {
@@ -164,19 +199,20 @@ bool Playlist::load(const std::string& folderName) {
                         continue;
                     }
                     if (!hasAudioExt(fn)) continue;
-                    std::string openPath = pathResolve(fullPath);
-                    size_t osl = openPath.rfind('/');
-                    std::string openFn = (osl != std::string::npos)
-                                         ? openPath.substr(osl + 1) : openPath;
+                    // fn son los bytes exactos que devolvio readdir: la ruta
+                    // se abre tal cual, y pathFopen tolera variantes al
+                    // reproducir. (Antes habia aqui un pathResolve = un stat
+                    // por archivo, que con playlists grandes congelaba la
+                    // carga y cortaba el audio varios segundos.)
                     Track t;
-                    t.path = openPath;
-                    size_t dot = openFn.find_last_of('.');
+                    t.path = fullPath;
+                    size_t dot = fn.find_last_of('.');
                     std::string stem = (dot == std::string::npos)
-                                       ? openFn : openFn.substr(0, dot);
+                                       ? fn : fn.substr(0, dot);
                     t.filename = textToUtf8(stem);
                     // Clave de cache = ruta relativa dentro de la playlist
                     std::string cacheKey = relPrefix.empty()
-                                           ? openFn : relPrefix + "/" + openFn;
+                                           ? fn : relPrefix + "/" + fn;
                     auto it = cache.find(cacheKey);
 
                     // Entrada de cache fiable solo si sus textos ya estan
@@ -208,7 +244,7 @@ bool Playlist::load(const std::string& folderName) {
                         // Archivo nuevo (o cache descartada): stat para size/mtime
                         // y se escaneara su metadata en segundo plano.
                         struct stat st;
-                        if (pathStat(openPath, &st) == 0) {
+                        if (pathStat(fullPath, &st) == 0) {
                             t.mtime = (uint32_t)st.st_mtime;
                             t.fsize = (uint32_t)st.st_size;
                         } else {
@@ -217,9 +253,9 @@ bool Playlist::load(const std::string& folderName) {
                             // problemas de encoding del nombre de archivo.
                             FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
                             if (lf) {
-                                fprintf(lf, "scan: stat fallo: %s\n  bytes:", openPath.c_str());
-                                for (size_t bi = 0; bi < openFn.size(); ++bi)
-                                    fprintf(lf, " %02X", (unsigned char)openFn[bi]);
+                                fprintf(lf, "scan: stat fallo: %s\n  bytes:", fullPath.c_str());
+                                for (size_t bi = 0; bi < fn.size(); ++bi)
+                                    fprintf(lf, " %02X", (unsigned char)fn[bi]);
                                 fprintf(lf, "\n");
                                 fclose(lf);
                             }
@@ -229,7 +265,6 @@ bool Playlist::load(const std::string& folderName) {
                     tracks_.push_back(std::move(t));
                 }
             }
-            closedir(d);
         };
     scanDir(dir, "");
 
@@ -428,6 +463,7 @@ void Playlist::setOrder(const std::vector<size_t>& order, size_t pos) {
 
 void Playlist::saveMetaCache() const {
     if (tracks_.empty() || name_.empty()) return;
+    SdLockGuard _sd;
     std::string dir  = "sdmc:/3ds/MonPlayer3ds/playlists/" + name_;
     std::string path = dir + "/.metacache";
     FILE* f = fopen(path.c_str(), "wb");

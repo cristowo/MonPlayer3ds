@@ -112,7 +112,12 @@ struct Impl {
     Biquad  eq[5][2];       // 5 bandas × 2 canales (L/R)
     int     eqPreset = 0;   // preset activo (0=Plano)
 
-    mpg123_handle* mh = nullptr;   // MP3: reutilizado entre pistas
+    mpg123_handle* mh = nullptr;
+    // fd asociado a mh via mpg123_open_fd. mpg123_close() NO lo cierra (solo
+    // cierra streams que abrio la propia libreria): hay que hacer close()
+    // manual o se fuga 1 descriptor por pista y a los ~16 la app entera se
+    // queda sin poder abrir archivos.
+    int mp3Fd = -1;   // MP3: reutilizado entre pistas
 
 #ifdef HAVE_VORBIS
     OggVorbis_File* vf = nullptr;
@@ -285,6 +290,7 @@ static void closeDecoder(Impl* impl) {
     switch (impl->fmt) {
     case FmtType::Mp3:
         if (impl->mh) mpg123_close(impl->mh);
+        if (impl->mp3Fd >= 0) { close(impl->mp3Fd); impl->mp3Fd = -1; }
         break;
 #ifdef HAVE_VORBIS
     case FmtType::Ogg:
@@ -299,9 +305,12 @@ static void closeDecoder(Impl* impl) {
 #ifdef HAVE_FLAC
     case FmtType::Flac:
         if (impl->flac.dec) {
+            // OJO: finish() cierra el FILE* pasado a init_FILE (libFLAC toma
+            // posesion del handle). Cerrarlo aqui de nuevo seria double-fclose.
             FLAC__stream_decoder_finish(impl->flac.dec);
             FLAC__stream_decoder_delete(impl->flac.dec);
             impl->flac.dec = nullptr;
+            impl->flac.f   = nullptr;
         }
         if (impl->flac.f) { fclose(impl->flac.f); impl->flac.f = nullptr; }
         delete[] impl->flac.ring; impl->flac.ring = nullptr;
@@ -350,11 +359,14 @@ static bool openTrack(Impl* impl, const std::string& path,
                 if (fd >= 0) close(fd);
                 return false;
             }
+            impl->mp3Fd = fd;
         }
 
         long rate = 44100; int ch = 2, enc = 0;
         if (mpg123_getformat(impl->mh, &rate, &ch, &enc) != MPG123_OK) {
-            mpg123_close(impl->mh); return false;
+            mpg123_close(impl->mh);
+            close(impl->mp3Fd); impl->mp3Fd = -1;
+            return false;
         }
         mpg123_format_none(impl->mh);
         mpg123_format(impl->mh, rate, MPG123_STEREO, MPG123_ENC_SIGNED_16);
@@ -450,9 +462,9 @@ static bool openTrack(Impl* impl, const std::string& path,
         }
         FLAC__stream_decoder_process_until_end_of_metadata(fs.dec);
         if (fs.rate <= 0) {
-            FLAC__stream_decoder_finish(fs.dec);
+            FLAC__stream_decoder_finish(fs.dec);   // tambien cierra fs.f
             FLAC__stream_decoder_delete(fs.dec); fs.dec = nullptr;
-            if (fs.f) { fclose(fs.f); fs.f = nullptr; }
+            fs.f = nullptr;
             delete[] fs.ring; fs.ring = nullptr;
             return false;
         }
@@ -743,7 +755,7 @@ void AudioEngine::exit() {
 
     if (impl_) {
         Impl* impl = I(impl_);
-        closeDecoder(impl);
+        { SdLockGuard _sd; closeDecoder(impl); }
         if (impl->mh) { mpg123_delete(impl->mh); impl->mh = nullptr; }
         if (impl->audioBuffer) linearFree(impl->audioBuffer);
         delete impl;
@@ -818,7 +830,9 @@ void AudioEngine::run() {
             ndspChnWaveBufClear(kChannel);
             int sr = 44100, ch = 2;
             double dur = 0.0;
-            if (openTrack(impl, path, sr, ch, dur)) {
+            bool opened;
+            { SdLockGuard _sd; opened = openTrack(impl, path, sr, ch, dur); }
+            if (opened) {
                 sampleRate_.store(sr);
                 channels_.store(ch);
                 ndspChnSetRate(kChannel, (float)sr);
@@ -845,14 +859,15 @@ void AudioEngine::run() {
 
         if (stopRequested_.exchange(false)) {
             ndspChnWaveBufClear(kChannel);
-            closeDecoder(impl);
+            { SdLockGuard _sd; closeDecoder(impl); }
             hasTrack_.store(false);
             finished_.store(false);
         }
 
         if (seekRequested_.exchange(false) && impl->decoderOpen) {
             int sr = sampleRate_.load();
-            unsigned long long newPos = seekDecoder(impl, seekTarget_.load(), sr);
+            unsigned long long newPos;
+            { SdLockGuard _sd; newPos = seekDecoder(impl, seekTarget_.load(), sr); }
             ndspChnWaveBufClear(kChannel);
             samplesPlayed_.store(newPos);
             finished_.store(false);
@@ -875,7 +890,8 @@ void AudioEngine::run() {
             int16_t* dst     = (int16_t*)impl->waveBufs[i].data_vaddr;
             size_t wantBytes = IMPL_SAMPLES * 2 * sizeof(int16_t);
             size_t doneBytes = 0;
-            int rc = readSamples(impl, dst, wantBytes, doneBytes);
+            int rc;
+            { SdLockGuard _sd; rc = readSamples(impl, dst, wantBytes, doneBytes); }
 
             if (doneBytes > 0) {
                 size_t frames = doneBytes / (2 * sizeof(int16_t));
@@ -939,7 +955,9 @@ void AudioEngine::run() {
 
                 if (!nxt.empty()) {
                     int nsr = 44100, nch = 2; double ndur = 0.0;
-                    if (openTrack(impl, nxt, nsr, nch, ndur)) {
+                    bool opened2;
+                    { SdLockGuard _sd; opened2 = openTrack(impl, nxt, nsr, nch, ndur); }
+                    if (opened2) {
                         ndspChnSetRate(kChannel, (float)nsr);
                         sampleRate_.store(nsr); channels_.store(nch);
                         samplesPlayed_.store(0); duration_.store(ndur);

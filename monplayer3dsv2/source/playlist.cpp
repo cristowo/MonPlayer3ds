@@ -118,13 +118,40 @@ bool Playlist::load(const std::string& folderName) {
                 if (fn == "." || fn == "..") continue;
                 std::string fullPath = absDir + "/" + fn;
 
+                // Nombres corruptos por descargadores (bytes UTF-8 como
+                // unidades U+FF00+byte, p.ej. "Adiￃﾳs"): el FS los lista
+                // pero a menudo no puede abrirlos. Se intenta renombrar al
+                // nombre correcto UNA vez por entrada (archivo o carpeta).
+                {
+                    static std::set<std::string> attempted;
+                    std::string fixedFn = repairFf00Name(fn);
+                    if (!fixedFn.empty() && fixedFn != fn &&
+                        attempted.insert(fullPath).second) {
+                        std::string fixedPath = absDir + "/" + fixedFn;
+                        bool renamed =
+                            (::rename(fullPath.c_str(), fixedPath.c_str()) == 0);
+                        FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
+                        if (lf) {
+                            fprintf(lf, "scan: %s nombre roto: %s -> %s\n",
+                                    renamed ? "reparado" : "NO se pudo reparar"
+                                              " (arreglar en el PC)",
+                                    fullPath.c_str(), fixedFn.c_str());
+                            fclose(lf);
+                        }
+                        if (renamed) {
+                            fn       = fixedFn;
+                            fullPath = fixedPath;
+                        }
+                    }
+                }
+
                 // Tipo via d_type para evitar stat en entradas que no son audio.
                 bool isDir;
                 if (e->d_type == DT_DIR)      isDir = true;
                 else if (e->d_type == DT_REG) isDir = false;
                 else {
                     struct stat st;
-                    if (stat(fullPath.c_str(), &st) != 0) continue;
+                    if (pathStat(fullPath, &st) != 0) continue;
                     isDir = S_ISDIR(st.st_mode);
                 }
 
@@ -132,49 +159,24 @@ bool Playlist::load(const std::string& folderName) {
                     // Subcarpeta: recursion
                     scanDir(fullPath, relPrefix.empty() ? fn : relPrefix + "/" + fn);
                 } else {
-                    // Nombres corruptos por descargadores (bytes UTF-8 como
-                    // unidades U+FF00+byte, p.ej. "Adiￃﾳs"): el FS los lista
-                    // pero no puede abrirlos. Se intenta renombrar al nombre
-                    // correcto UNA vez por archivo y sesion (en la practica el
-                    // FS tampoco puede renombrarlos — hay que arreglarlos en
-                    // el PC con la SD montada — pero el intento es gratis y
-                    // evitamos reintentar/llenar el log en cada recarga).
-                    {
-                        static std::set<std::string> attempted;
-                        std::string fixedFn = repairFf00Name(fn);
-                        if (!fixedFn.empty() && fixedFn != fn &&
-                            attempted.insert(fullPath).second) {
-                            std::string fixedPath = absDir + "/" + fixedFn;
-                            bool renamed =
-                                (::rename(fullPath.c_str(), fixedPath.c_str()) == 0);
-                            FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
-                            if (lf) {
-                                fprintf(lf, "scan: %s nombre roto: %s -> %s\n",
-                                        renamed ? "reparado" : "NO se pudo reparar"
-                                                  " (arreglar en el PC)",
-                                        fullPath.c_str(), fixedFn.c_str());
-                                fclose(lf);
-                            }
-                            if (renamed) {
-                                fn       = fixedFn;
-                                fullPath = fixedPath;
-                            }
-                        }
-                        // Si ya se intento esta sesion, se sigue tal cual
-                        // (la pista quedara listada aunque no pueda sonar).
-                    }
-
                     if (relPrefix.empty() && strcasecmp(fn.c_str(), "icon.png") == 0) {
                         iconPath_ = fullPath;
                         continue;
                     }
                     if (!hasAudioExt(fn)) continue;
+                    std::string openPath = pathResolve(fullPath);
+                    size_t osl = openPath.rfind('/');
+                    std::string openFn = (osl != std::string::npos)
+                                         ? openPath.substr(osl + 1) : openPath;
                     Track t;
-                    t.path = fullPath;
-                    size_t dot = fn.find_last_of('.');
-                    t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+                    t.path = openPath;
+                    size_t dot = openFn.find_last_of('.');
+                    std::string stem = (dot == std::string::npos)
+                                       ? openFn : openFn.substr(0, dot);
+                    t.filename = textToUtf8(stem);
                     // Clave de cache = ruta relativa dentro de la playlist
-                    std::string cacheKey = relPrefix.empty() ? fn : relPrefix + "/" + fn;
+                    std::string cacheKey = relPrefix.empty()
+                                           ? openFn : relPrefix + "/" + openFn;
                     auto it = cache.find(cacheKey);
 
                     // Entrada de cache fiable solo si sus textos ya estan
@@ -206,7 +208,7 @@ bool Playlist::load(const std::string& folderName) {
                         // Archivo nuevo (o cache descartada): stat para size/mtime
                         // y se escaneara su metadata en segundo plano.
                         struct stat st;
-                        if (stat(fullPath.c_str(), &st) == 0) {
+                        if (pathStat(openPath, &st) == 0) {
                             t.mtime = (uint32_t)st.st_mtime;
                             t.fsize = (uint32_t)st.st_size;
                         } else {
@@ -215,9 +217,9 @@ bool Playlist::load(const std::string& folderName) {
                             // problemas de encoding del nombre de archivo.
                             FILE* lf = fopen("sdmc:/3ds/MonPlayer3ds/log.txt", "a");
                             if (lf) {
-                                fprintf(lf, "scan: stat fallo: %s\n  bytes:", fullPath.c_str());
-                                for (size_t bi = 0; bi < fn.size(); ++bi)
-                                    fprintf(lf, " %02X", (unsigned char)fn[bi]);
+                                fprintf(lf, "scan: stat fallo: %s\n  bytes:", openPath.c_str());
+                                for (size_t bi = 0; bi < openFn.size(); ++bi)
+                                    fprintf(lf, " %02X", (unsigned char)openFn[bi]);
                                 fprintf(lf, "\n");
                                 fclose(lf);
                             }
@@ -269,16 +271,18 @@ bool Playlist::loadFromPaths(const std::string& displayName,
     tracks_.reserve(paths.size());
 
     for (const auto& p : paths) {
+        std::string openPath = pathResolve(p);
         struct stat st;
-        if (stat(p.c_str(), &st) != 0) continue;
+        if (pathStat(openPath, &st) != 0) continue;
 
-        size_t sl = p.rfind('/');
-        std::string fn = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+        size_t sl = openPath.rfind('/');
+        std::string fn = (sl != std::string::npos) ? openPath.substr(sl + 1) : openPath;
 
         Track t;
-        t.path = p;
+        t.path = openPath;
         size_t dot = fn.find_last_of('.');
-        t.filename = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+        std::string stem = (dot == std::string::npos) ? fn : fn.substr(0, dot);
+        t.filename = textToUtf8(stem);
         t.title  = t.filename;  // placeholder; el hilo de metadatos lo actualiza
 
         tracks_.push_back(std::move(t));

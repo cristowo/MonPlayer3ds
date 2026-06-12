@@ -1,10 +1,12 @@
 #include "audio.h"
+#include "metadata.h"
 #include <3ds.h>
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <cctype>
 #include <mpg123.h>
 
@@ -42,6 +44,7 @@ enum class FmtType { None, Mp3, Ogg, Opus, Flac, Wav };
 #ifdef HAVE_FLAC
 struct FlacState {
     FLAC__StreamDecoder* dec = nullptr;
+    FILE* f = nullptr;
     int16_t* ring = nullptr;
     size_t cap = 0, wpos = 0, rpos = 0, avail = 0;
     int rate = 0, channels = 0;
@@ -155,7 +158,7 @@ static FmtType detectFormat(const std::string& path) {
 #endif
     // Extension desconocida: intentar por magic bytes (max 36 bytes)
     uint8_t hdr[36] = {};
-    FILE* mf = fopen(path.c_str(), "rb");
+    FILE* mf = pathFopen(path, "rb");
     if (!mf) return FmtType::None;
     size_t mn = fread(hdr, 1, sizeof(hdr), mf);
     fclose(mf);
@@ -300,6 +303,7 @@ static void closeDecoder(Impl* impl) {
             FLAC__stream_decoder_delete(impl->flac.dec);
             impl->flac.dec = nullptr;
         }
+        if (impl->flac.f) { fclose(impl->flac.f); impl->flac.f = nullptr; }
         delete[] impl->flac.ring; impl->flac.ring = nullptr;
         impl->flac.avail = impl->flac.wpos = impl->flac.rpos = 0;
         impl->flac.eof = impl->flac.error = false;
@@ -337,7 +341,16 @@ static bool openTrack(Impl* impl, const std::string& path,
             if (!impl->mh) return false;
         }
         mpg123_param(impl->mh, MPG123_ADD_FLAGS, MPG123_FUZZY, 0.0);
-        if (mpg123_open(impl->mh, path.c_str()) != MPG123_OK) return false;
+        {
+            FILE* pf = pathFopen(path, "rb");
+            if (!pf) return false;
+            int fd = dup(fileno(pf));
+            fclose(pf);
+            if (fd < 0 || mpg123_open_fd(impl->mh, fd) != MPG123_OK) {
+                if (fd >= 0) close(fd);
+                return false;
+            }
+        }
 
         long rate = 44100; int ch = 2, enc = 0;
         if (mpg123_getformat(impl->mh, &rate, &ch, &enc) != MPG123_OK) {
@@ -353,7 +366,7 @@ static bool openTrack(Impl* impl, const std::string& path,
             struct mpg123_frameinfo fi;
             if (mpg123_info(impl->mh, &fi) == MPG123_OK && fi.bitrate > 0) {
                 struct stat st;
-                if (stat(path.c_str(), &st) == 0 && st.st_size > 0)
+                if (pathStat(path, &st) == 0 && st.st_size > 0)
                     outDuration = (double)st.st_size / ((double)fi.bitrate * 125.0);
             }
         }
@@ -371,7 +384,7 @@ static bool openTrack(Impl* impl, const std::string& path,
     if (fmt == FmtType::Ogg) {
         impl->vf = new (std::nothrow) OggVorbis_File();
         if (!impl->vf) return false;
-        FILE* ovf = fopen(path.c_str(), "rb");
+        FILE* ovf = pathFopen(path, "rb");
         if (!ovf || ov_open(ovf, impl->vf, nullptr, 0) != 0) {
             if (ovf) fclose(ovf);
             delete impl->vf; impl->vf = nullptr; return false;
@@ -390,8 +403,15 @@ static bool openTrack(Impl* impl, const std::string& path,
     // ---- Opus (siempre 48000 Hz) --------------------------------
     if (fmt == FmtType::Opus) {
         int err = 0;
-        impl->of = op_open_file(path.c_str(), &err);
-        if (!impl->of) return false;
+        {
+            FILE* pf = pathFopen(path, "rb");
+            if (!pf) return false;
+            int fd = dup(fileno(pf));
+            fclose(pf);
+            if (fd < 0) return false;
+            impl->of = op_fdopen(fd, path.c_str(), &err);
+            if (!impl->of) { close(fd); return false; }
+        }
         outRate = 48000;
         ogg_int64_t total = op_pcm_total(impl->of, -1);
         if (total > 0) outDuration = (double)total / 48000.0;
@@ -414,9 +434,16 @@ static bool openTrack(Impl* impl, const std::string& path,
         fs.dec = FLAC__stream_decoder_new();
         if (!fs.dec) { delete[] fs.ring; fs.ring = nullptr; return false; }
 
-        FLAC__StreamDecoderInitStatus st = FLAC__stream_decoder_init_file(
-            fs.dec, path.c_str(), flacWrite, flacMeta, flacErr, &fs);
+        fs.f = pathFopen(path, "rb");
+        if (!fs.f) {
+            FLAC__stream_decoder_delete(fs.dec); fs.dec = nullptr;
+            delete[] fs.ring; fs.ring = nullptr;
+            return false;
+        }
+        FLAC__StreamDecoderInitStatus st = FLAC__stream_decoder_init_FILE(
+            fs.dec, fs.f, flacWrite, flacMeta, flacErr, &fs);
         if (st != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
+            fclose(fs.f); fs.f = nullptr;
             FLAC__stream_decoder_delete(fs.dec); fs.dec = nullptr;
             delete[] fs.ring; fs.ring = nullptr;
             return false;
@@ -425,6 +452,7 @@ static bool openTrack(Impl* impl, const std::string& path,
         if (fs.rate <= 0) {
             FLAC__stream_decoder_finish(fs.dec);
             FLAC__stream_decoder_delete(fs.dec); fs.dec = nullptr;
+            if (fs.f) { fclose(fs.f); fs.f = nullptr; }
             delete[] fs.ring; fs.ring = nullptr;
             return false;
         }
@@ -438,7 +466,7 @@ static bool openTrack(Impl* impl, const std::string& path,
     // ---- WAV (PCM/float, hasta 32-bit, mono/estereo) -----------
     if (fmt == FmtType::Wav) {
         WavState& ws = impl->wav;
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = pathFopen(path, "rb");
         if (!f) return false;
 
         auto rU16 = [](const uint8_t* p){ return (uint16_t)(p[0]|(p[1]<<8)); };

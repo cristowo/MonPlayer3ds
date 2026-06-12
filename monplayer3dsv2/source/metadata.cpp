@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cctype>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <unistd.h>
 
 // ------------------------------------------------------------------
 // Parser ID3v2 minimo para extraer SOLO la caratula (frame APIC/PIC).
@@ -50,7 +52,7 @@ static uint32_t be32(const uint8_t* p) {
 }
 
 std::vector<uint8_t> readCoverFast(const std::string& path) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = pathFopen(path, "rb");
     if (!f) return {};
 
     uint8_t hdr[10];
@@ -350,6 +352,117 @@ std::string repairFf00Name(const std::string& s) {
     return bytes;
 }
 
+// ------------------------------------------------------------------
+// Rutas con tildes / nombres FF00: el VFS de la 3DS y algunas librerias
+// (mpg123, opusfile, FLAC metadata) fallan si la ruta no coincide exactamente
+// con lo que hay en FAT. Estas utilidades prueban variantes y, en ultimo
+// recurso, re-leen el directorio padre para recuperar los bytes de readdir.
+// ------------------------------------------------------------------
+
+static std::string pathJoinDir(const std::string& dir, const std::string& name) {
+    if (dir.empty() || dir == ".") return name;
+    if (dir.back() == '/') return dir + name;
+    return dir + "/" + name;
+}
+
+static bool pathNamesMatch(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    std::string ra = repairFf00Name(a);
+    std::string rb = repairFf00Name(b);
+    if (!ra.empty() && ra == b) return true;
+    if (!rb.empty() && a == rb) return true;
+    if (!ra.empty() && !rb.empty() && ra == rb) return true;
+    return false;
+}
+
+static std::string pathResolveViaReaddir(const std::string& path) {
+    size_t slash = path.rfind('/');
+    std::string dir  = (slash == std::string::npos) ? "." : path.substr(0, slash);
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+
+    DIR* d = opendir(dir.c_str());
+    if (!d) return "";
+    struct dirent* e;
+    std::string found;
+    while ((e = readdir(d)) != nullptr) {
+        std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        if (pathNamesMatch(name, base)) {
+            found = pathJoinDir(dir, name);
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+FILE* pathFopen(const std::string& path, const char* mode) {
+    FILE* f = fopen(path.c_str(), mode);
+    if (f) return f;
+
+    size_t slash = path.rfind('/');
+    std::string dir  = (slash == std::string::npos) ? "." : path.substr(0, slash);
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    std::string fixed = repairFf00Name(base);
+    if (!fixed.empty() && fixed != base) {
+        f = fopen(pathJoinDir(dir, fixed).c_str(), mode);
+        if (f) return f;
+    }
+
+    std::string via = pathResolveViaReaddir(path);
+    if (!via.empty() && via != path)
+        f = fopen(via.c_str(), mode);
+    return f;
+}
+
+int pathStat(const std::string& path, struct stat* st) {
+    if (stat(path.c_str(), st) == 0) return 0;
+
+    size_t slash = path.rfind('/');
+    std::string dir  = (slash == std::string::npos) ? "." : path.substr(0, slash);
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    std::string fixed = repairFf00Name(base);
+    if (!fixed.empty() && fixed != base) {
+        if (stat(pathJoinDir(dir, fixed).c_str(), st) == 0) return 0;
+    }
+
+    std::string via = pathResolveViaReaddir(path);
+    if (!via.empty() && via != path)
+        return stat(via.c_str(), st);
+    return -1;
+}
+
+std::string pathResolve(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) return path;
+
+    size_t slash = path.rfind('/');
+    std::string dir  = (slash == std::string::npos) ? "." : path.substr(0, slash);
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    std::string fixed = repairFf00Name(base);
+    if (!fixed.empty() && fixed != base) {
+        std::string alt = pathJoinDir(dir, fixed);
+        if (stat(alt.c_str(), &st) == 0) return alt;
+    }
+
+    std::string via = pathResolveViaReaddir(path);
+    if (!via.empty()) return via;
+    return path;
+}
+
+static bool mpg123OpenPath(mpg123_handle* mh, const std::string& path) {
+    FILE* f = pathFopen(path, "rb");
+    if (!f) return false;
+    int fd = dup(fileno(f));
+    fclose(f);
+    if (fd < 0) return false;
+    if (mpg123_open_fd(mh, fd) != MPG123_OK) {
+        close(fd);
+        return false;
+    }
+    return true;
+}
+
 // Precompone acentos combinantes (texto NFD, tipico de archivos creados en
 // macOS): "a" + U+0301 (CC 81 en UTF-8) → "á". La fuente de la 3DS no tiene
 // marcas combinantes y las pintaria como un acento suelto junto a la letra.
@@ -539,7 +652,7 @@ static void applyVorbisComment(const char* comment, TrackMeta& meta) {
 static TrackMeta readOggMeta(const std::string& path) {
     TrackMeta meta;
     OggVorbis_File vf;
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = pathFopen(path, "rb");
     if (!f) return meta;
     if (ov_open(f, &vf, nullptr, 0) != 0) { fclose(f); return meta; }
     vorbis_comment* vc = ov_comment(&vf, -1);
@@ -556,8 +669,13 @@ static TrackMeta readOggMeta(const std::string& path) {
 static TrackMeta readOpusMeta(const std::string& path) {
     TrackMeta meta;
     int err = 0;
-    OggOpusFile* of = op_open_file(path.c_str(), &err);
-    if (!of) return meta;
+    FILE* f = pathFopen(path, "rb");
+    if (!f) return meta;
+    int fd = dup(fileno(f));
+    fclose(f);
+    if (fd < 0) return meta;
+    OggOpusFile* of = op_fdopen(fd, path.c_str(), &err);
+    if (!of) { close(fd); return meta; }
     const OpusTags* tags = op_tags(of, -1);
     if (tags) {
         for (int i = 0; i < tags->comments; ++i)
@@ -572,7 +690,8 @@ static TrackMeta readOpusMeta(const std::string& path) {
 static TrackMeta readFlacMeta(const std::string& path) {
     TrackMeta meta;
     FLAC__StreamMetadata* block = nullptr;
-    if (!FLAC__metadata_get_tags(path.c_str(), &block)) return meta;
+    std::string rp = pathResolve(path);
+    if (!FLAC__metadata_get_tags(rp.c_str(), &block)) return meta;
     if (block && block->type == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
         FLAC__StreamMetadata_VorbisComment& vc = block->data.vorbis_comment;
         for (FLAC__uint32 i = 0; i < vc.num_comments; ++i)
@@ -611,7 +730,7 @@ TrackMeta readTrackMetaText(const std::string& path) {
 
 static TrackMeta readId3Meta(const std::string& path) {
     TrackMeta meta;
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = pathFopen(path, "rb");
     if (!f) return meta;
 
     uint8_t hdr[10];
@@ -713,6 +832,7 @@ static void splitFilenameArtistTitle(const std::string& stem,
 }
 
 void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem) {
+    std::string stem = textToUtf8(filenameStem);
     // textToUtf8 al final: deja los textos "estables" (UTF-8 valido, sin
     // mojibake ni acentos descompuestos) tal cual se persisten en cache.
     meta.title  = textToUtf8(cleanMetaText(std::move(meta.title)));
@@ -720,13 +840,13 @@ void applyTrackMetaDefaults(TrackMeta& meta, const std::string& filenameStem) {
     meta.album  = textToUtf8(cleanMetaText(std::move(meta.album)));
 
     if (meta.title.empty())
-        meta.title = filenameStem;
+        meta.title = stem;
 
-    if (iequals(meta.title, filenameStem))
-        splitFilenameArtistTitle(filenameStem, meta.artist, meta.title);
+    if (iequals(meta.title, stem))
+        splitFilenameArtistTitle(stem, meta.artist, meta.title);
 
     if (meta.artist.empty())
-        splitFilenameArtistTitle(filenameStem, meta.artist, meta.title);
+        splitFilenameArtistTitle(stem, meta.artist, meta.title);
 
     trimInPlace(meta.title);
     trimInPlace(meta.artist);
@@ -741,7 +861,7 @@ int readTrackDurationSec(const std::string& path) {
 #ifdef HAVE_VORBIS
     if (dur <= 0.0 && pathEndsWith(path, ".ogg")) {
         OggVorbis_File vf;
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = pathFopen(path, "rb");
         if (f) {
             if (ov_open(f, &vf, nullptr, 0) == 0) {
                 ogg_int64_t ms = ov_time_total(&vf, -1);
@@ -756,7 +876,16 @@ int readTrackDurationSec(const std::string& path) {
 #ifdef HAVE_OPUS
     if (dur <= 0.0 && pathEndsWith(path, ".opus")) {
         int err = 0;
-        OggOpusFile* of = op_open_file(path.c_str(), &err);
+        FILE* pf = pathFopen(path, "rb");
+        OggOpusFile* of = nullptr;
+        if (pf) {
+            int fd = dup(fileno(pf));
+            fclose(pf);
+            if (fd >= 0)
+                of = op_fdopen(fd, path.c_str(), &err);
+            else
+                err = -1;
+        }
         if (of) {
             ogg_int64_t total = op_pcm_total(of, -1);
             if (total > 0) dur = (double)total / 48000.0;
@@ -767,7 +896,8 @@ int readTrackDurationSec(const std::string& path) {
 #ifdef HAVE_FLAC
     if (dur <= 0.0 && pathEndsWith(path, ".flac")) {
         FLAC__StreamMetadata si;
-        if (FLAC__metadata_get_streaminfo(path.c_str(), &si)) {
+        std::string rp = pathResolve(path);
+        if (FLAC__metadata_get_streaminfo(rp.c_str(), &si)) {
             uint64_t total = si.data.stream_info.total_samples;
             uint32_t rate  = si.data.stream_info.sample_rate;
             if (total > 0 && rate > 0) dur = (double)total / (double)rate;
@@ -775,7 +905,7 @@ int readTrackDurationSec(const std::string& path) {
     }
 #endif
     if (dur <= 0.0 && pathEndsWith(path, ".wav")) {
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = pathFopen(path, "rb");
         if (f) {
             auto rU16 = [](const uint8_t* p){ return (uint16_t)(p[0]|(p[1]<<8)); };
             auto rU32 = [](const uint8_t* p){
@@ -812,7 +942,7 @@ int readTrackDurationSec(const std::string& path) {
     // MP3: Xing/VBRI header (rapido, exacto para VBR) → mpg123_length → bitrate fallback
     if (dur <= 0.0) {
         // Intentar leer Xing o VBRI header sin abrir mpg123 (lectura de ~4KB).
-        FILE* fmp = fopen(path.c_str(), "rb");
+        FILE* fmp = pathFopen(path, "rb");
         if (fmp) {
             uint8_t mb[4096];
             size_t mn = fread(mb, 1, sizeof(mb), fmp);
@@ -859,7 +989,7 @@ int readTrackDurationSec(const std::string& path) {
         int err2 = MPG123_OK;
         mpg123_handle* mh = mpg123_new(nullptr, &err2);
         if (mh) {
-            if (mpg123_open(mh, path.c_str()) == MPG123_OK) {
+            if (mpg123OpenPath(mh, path)) {
                 long rate = 44100; int ch2 = 2, enc = 0;
                 if (mpg123_getformat(mh, &rate, &ch2, &enc) == MPG123_OK && rate > 0) {
                     off_t lenS = mpg123_length(mh);
@@ -894,7 +1024,7 @@ TrackMeta readTrackMeta(const std::string& path, bool loadCover) {
     if (loadCover)
         mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_PICTURE, 0.0);
 
-    if (mpg123_open(mh, path.c_str()) != MPG123_OK) {
+    if (!mpg123OpenPath(mh, path)) {
         mpg123_delete(mh);
         return meta;
     }

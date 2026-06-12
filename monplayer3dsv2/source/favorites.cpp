@@ -1,4 +1,5 @@
 #include "favorites.h"
+#include "metadata.h"
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -16,7 +17,7 @@ std::string FavoritesDB::pathToKey(const std::string& fullPath) {
 
 static bool fileExists(const std::string& p) {
     struct stat st;
-    return stat(p.c_str(), &st) == 0;
+    return pathStat(p, &st) == 0;
 }
 
 void FavoritesDB::load() {

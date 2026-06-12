@@ -2,6 +2,8 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <cstdio>
+#include <sys/stat.h>
 
 // Lee metadatos de archivos de audio. Soporta ID3v2 (MP3/WAV), Vorbis
 // comments (OGG/Opus) y FLAC metadata. Devuelve titulo, artista, album
@@ -57,3 +59,10 @@ std::string textToUtf8(const std::string& s);
 // El FS del 3DS lista esos nombres pero NO puede abrirlos. Devuelve el
 // nombre corregido, o "" si el patron no aplica a este nombre.
 std::string repairFf00Name(const std::string& s);
+
+// Apertura de archivos tolerante a nombres con tildes/acentos y nombres
+// FF00 corruptos: prueba variantes de ruta y, si hace falta, re-escanea el
+// directorio padre para usar los bytes exactos que devuelve readdir.
+FILE* pathFopen(const std::string& path, const char* mode);
+int   pathStat(const std::string& path, struct stat* st);
+std::string pathResolve(const std::string& path);

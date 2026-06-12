@@ -33,7 +33,7 @@ bool Lyrics::loadForSong(const std::string& songPath) {
         ? songPath.substr(0, dot) + ".lrc"
         : songPath + ".lrc";
 
-    FILE* f = fopen(lrcPath.c_str(), "rb");
+    FILE* f = pathFopen(lrcPath, "rb");
     if (!f) return false;
 
     double offsetSec = 0.0;

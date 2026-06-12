@@ -1,4 +1,5 @@
 #include "image_loader.h"
+#include "metadata.h"
 #include <3ds.h>
 #include <png.h>
 #include <cstdio>
@@ -141,7 +142,7 @@ static LoadedImage decodeCommon(png_structp png, png_infop info) {
 
 LoadedImage loadPngImage(const std::string& path) {
     LoadedImage fail;
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = pathFopen(path, "rb");
     if (!f) return fail;
 
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);

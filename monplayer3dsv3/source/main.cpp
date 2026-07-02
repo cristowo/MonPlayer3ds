@@ -1,19 +1,22 @@
-// MonPlayer3DS v3 — Spotify Connect nativo.
+// MonPlayer3DS v3 — Spotify Connect nativo, version minima.
 //
-// Flujo: credenciales guardadas en SD (o zeroconf si no hay/caducaron) ->
-// Session::authenticate -> SpircHandler -> TrackPlayer decodifica Vorbis ->
-// SpotifyPlayer lo vuelca a NDSP. La 3DS suena; el movil actua de mando.
+// La 3DS es un altavoz Spotify Connect puro: todo se controla desde el
+// movil (play/pausa/pista/volumen/dispositivo). La consola solo muestra
+// estado en la consola de texto. Sin UI grafica, sin caratulas, sin
+// botones: es la arquitectura de la primera version que sono estable.
 
 #include "ctru_compat.h"
 #include <arpa/inet.h>
 #include <malloc.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <atomic>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 
+#include <BellLogger.h>
 #include <CSpotContext.h>
 #include <LoginBlob.h>
 #include <SpircHandler.h>
@@ -24,6 +27,70 @@
 
 static constexpr u32 kSocBufSize = 0x100000;  // 1 MiB, alineado a 0x1000
 static const char* kCredsPath = "sdmc:/3ds/MonPlayer3ds/spotify_credentials.json";
+
+// std::thread usa el stack por defecto de devkitARM (pequeno). El hilo de
+// sesion ejecuta TLS y los callbacks de Mercury: necesita stack de verdad.
+static void runDetachedBigStack(std::function<void()> fn) {
+    auto* f = new std::function<void()>(std::move(fn));
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 128 * 1024);
+    pthread_create(&t, &a, [](void* p) -> void* {
+        auto* fp = (std::function<void()>*)p;
+        (*fp)();
+        delete fp;
+        return nullptr;
+    }, f);
+    pthread_detach(t);
+    pthread_attr_destroy(&a);
+}
+
+// ---------------------------------------------------------------------------
+// Botones tactiles en la pantalla inferior (consola de texto, cero GPU).
+// Layout en celdas de 8x8 px (consola inferior: 40x30 celdas, 320x240 px).
+// ---------------------------------------------------------------------------
+struct TouchZone { int x1, y1, x2, y2; };
+static const TouchZone kZonePrev  = {  8,  32,  88,  80 };
+static const TouchZone kZonePlay  = { 120,  32, 200,  80 };
+static const TouchZone kZoneNext  = { 232,  32, 312,  80 };
+static const TouchZone kZoneShuf  = {  8, 128, 152, 168 };
+static const TouchZone kZoneRep   = { 168, 128, 312, 168 };
+
+static bool inZone(const TouchZone& z, const touchPosition& t) {
+    return t.px >= z.x1 && t.px <= z.x2 && t.py >= z.y1 && t.py <= z.y2;
+}
+
+static void drawButtons(PrintConsole* bot, PrintConsole* top,
+                        bool paused, bool shuf, bool rep, bool active) {
+    // El mutex del logger evita que un log de otro hilo caiga en la
+    // consola inferior mientras esta seleccionada.
+    std::scoped_lock lk(loggerMutex());
+    consoleSelect(bot);
+    printf("\x1b[2J");
+
+    printf("\x1b[2;13H%s", active ? "* CONTROLES *" : "(esperando)");
+
+    // Transporte: filas 5-10, cajas de 10 celdas
+    printf("\x1b[5;2H+---------+ +---------+ +---------+");
+    for (int r = 6; r <= 9; r++)
+        printf("\x1b[%d;2H|         | |         | |         |", r);
+    printf("\x1b[10;2H+---------+ +---------+ +---------+");
+    printf("\x1b[7;6H|<<");
+    printf("\x1b[7;18H%s", paused ? "|>" : "||");
+    printf("\x1b[7;31H>>|");
+
+    // Shuffle / Repeat: filas 17-21
+    printf("\x1b[17;2H+-----------------+ +-----------------+");
+    for (int r = 18; r <= 20; r++)
+        printf("\x1b[%d;2H|                 | |                 |", r);
+    printf("\x1b[21;2H+-----------------+ +-----------------+");
+    printf("\x1b[19;5HSHUFFLE: %s", shuf ? "ON " : "off");
+    printf("\x1b[19;25HREPEAT: %s", rep ? "ON " : "off");
+
+    printf("\x1b[28;3HSTART: salir");
+    consoleSelect(top);
+}
 
 static std::string readFileAll(const char* path) {
     FILE* f = fopen(path, "rb");
@@ -47,13 +114,15 @@ static void writeFileAll(const char* path, const std::string& data) {
 
 int main() {
     gfxInitDefault();
-    consoleInit(GFX_TOP, nullptr);
-    printf("MonPlayer3DS v3 - Spotify Connect\n\n");
+    PrintConsole topC, botC;
+    consoleInit(GFX_TOP, &topC);
+    consoleInit(GFX_BOTTOM, &botC);
+    consoleSelect(&topC);
+    printf("MonPlayer3DS v3 (minimo)\n\n");
+    drawButtons(&botC, &topC, false, false, false, false);
 
-    // Imprescindible: CSPOT_LOG hace bellGlobalLogger->... sin comprobar
-    // null. Sin esto, el primer log de Session crashea el hilo de sesion.
-    // Ademas duplica todo a sdmc:/monplayer3ds3_log.txt (la consola pierde
-    // lineas con el scroll).
+    // Imprescindible: CSPOT_LOG deref el logger global sin comprobar null.
+    // Tambien copia el log a sdmc:/monplayer3ds3_log.txt.
     installFileLogger();
 
     u32* socBuf = (u32*)memalign(0x1000, kSocBufSize);
@@ -69,13 +138,10 @@ int main() {
 
         auto blob = std::make_shared<cspot::LoginBlob>("MonPlayer 3DS");
         std::atomic<bool> authed{false};
-        // true si esta tanda de credenciales viene de la SD (si fallan se
-        // borra el archivo y se vuelve al zeroconf, sin bucle infinito)
         std::atomic<bool> fromDisk{false};
         ZeroconfServer zc;
 
-        // El zeroconf corre siempre: permite re-emparejar desde el movil en
-        // cualquier momento, haya o no credenciales guardadas.
+        // Zeroconf siempre activo: re-emparejar desde el movil cuando sea.
         if (!zc.start(blob.get(), [&] { fromDisk = false; authed = true; })) {
             printf("FALLO al iniciar zeroconf\n");
             goto netExit;
@@ -89,41 +155,57 @@ int main() {
                 fromDisk = true;
                 authed = true;
             } else {
-                printf("mDNS multicast: %s\n",
-                       zc.multicastOk ? "OK" : "plan B (anuncios)");
-                printf("\nElige 'MonPlayer 3DS' en la app de Spotify\n(misma WiFi, cuenta Premium).\n\nEsperando...\n");
+                printf("Elige 'MonPlayer 3DS' en la app de Spotify\n(misma WiFi, cuenta Premium). Esperando...\n");
             }
         }
 
         std::unique_ptr<SpotifyPlayer> player;
         std::atomic<bool> sessionUp{false};
-        // Auto-takeover: al conectar, si hay musica sonando en otro
-        // dispositivo, traerla a la consola sin tocar el movil.
-        std::atomic<int> autoTakeoverTicks{0};  // frames restantes (60/s)
+
+        // Estado mostrado en los botones (para redibujar solo al cambiar)
+        bool bPaused = false, bShuf = false, bRep = false, bActive = false;
+        int skipCooldown = 0;  // frames; protege la cola de skips en rafaga
 
         while (aptMainLoop()) {
             hidScanInput();
-            if (hidKeysDown() & KEY_START) break;
+            u32 down = hidKeysDown();
+            if (down & KEY_START) break;
+            if (skipCooldown > 0) skipCooldown--;
 
-            // A = robar la reproduccion manualmente en cualquier momento
-            if (player && !player->active &&
-                ((hidKeysDown() & KEY_A) ||
-                 (autoTakeoverTicks > 0 && autoTakeoverTicks % 60 == 0))) {
-                if (player->takeover()) {
-                    printf("Reproduccion traida a la consola.\n");
-                    autoTakeoverTicks = 0;
+            // Touch en la pantalla inferior
+            if (player && (down & KEY_TOUCH)) {
+                touchPosition t;
+                hidTouchRead(&t);
+                if (inZone(kZonePlay, t)) {
+                    player->pauseToggle();
+                } else if (inZone(kZoneNext, t) && skipCooldown == 0) {
+                    player->next();
+                    skipCooldown = 30;
+                } else if (inZone(kZonePrev, t) && skipCooldown == 0) {
+                    player->prev();
+                    skipCooldown = 30;
+                } else if (inZone(kZoneShuf, t)) {
+                    player->toggleShuffle();
+                } else if (inZone(kZoneRep, t)) {
+                    player->toggleRepeat();
                 }
             }
-            if (autoTakeoverTicks > 0) autoTakeoverTicks--;
-            if (player && player->active) autoTakeoverTicks = 0;
+
+            // Redibuja los botones solo si cambio el estado
+            if (player) {
+                bool p = player->paused(), s = player->shuffleOn(),
+                     r = player->repeatOn(), a = player->active.load();
+                if (p != bPaused || s != bShuf || r != bRep || a != bActive) {
+                    bPaused = p; bShuf = s; bRep = r; bActive = a;
+                    drawButtons(&botC, &topC, p, s, r, a);
+                }
+            }
 
             if (authed.exchange(false) && !sessionUp) {
                 sessionUp = true;
-                printf("\nConectando como %s...\n", blob->getUserName().c_str());
+                printf("Conectando como %s...\n", blob->getUserName().c_str());
 
-                // Hilo suelto (detach): puede haber varios intentos por
-                // sesion (creds caducadas -> re-emparejar via zeroconf).
-                std::thread([&] {
+                runDetachedBigStack([&] {
                     bool usedDisk = fromDisk.load();
                     try {
                         auto ctx = cspot::Context::createFromBlob(blob);
@@ -132,45 +214,42 @@ int main() {
                         if (ctx->config.authData.empty())
                             throw std::runtime_error("autenticacion rechazada");
 
-                        // Login OK: guardar credenciales reutilizables
                         writeFileAll(kCredsPath, ctx->getCredentialsJson());
-                        printf("Sesion OK.\nSi ya suena musica en el movil, se\ntraera sola a la consola (o pulsa A).\nSi no, dale play en el movil y elige\n'MonPlayer 3DS' en dispositivos.\n");
+                        printf("Sesion OK. Controla todo desde el movil:\ndale play y elige 'MonPlayer 3DS'\nen el menu de dispositivos.\n\n");
 
                         auto handler = std::make_shared<cspot::SpircHandler>(ctx);
                         ctx->session->startTask();
                         player = std::make_unique<SpotifyPlayer>(handler);
-                        // ~10s intentando traer la musica que ya suene en
-                        // otro dispositivo (1 intento/s desde el hilo UI)
-                        autoTakeoverTicks = 10 * 60;
 
                         while (sessionUp)
                             ctx->session->handlePacket();
                     } catch (const std::exception& e) {
                         printf("ERROR de sesion: %s\n", e.what());
                         if (usedDisk) {
-                            // Credenciales de SD invalidas: fuera, y a
-                            // esperar re-emparejamiento por zeroconf.
                             remove(kCredsPath);
                             printf("Credenciales borradas. Re-empareja desde\nla app de Spotify del movil.\n");
                         }
-                        // el player viejo (si lo hay) queda mudo; el
-                        // siguiente login lo reemplaza — no lo tocamos desde
-                        // este hilo para no correr contra el hilo principal
                         sessionUp = false;
                     }
-                }).detach();
+                });
             }
 
-            if (player && player->trackChanged.exchange(false))
-                printf("\n> %s - %s\n", player->trackArtist.c_str(),
-                       player->trackName.c_str());
+            if (player && player->trackChanged.exchange(false)) {
+                auto m = player->meta();
+                // Diagnostico: heap usado y libre (fuga => "usado" sube
+                // sin parar con cada cambio de pista)
+                struct mallinfo mi = mallinfo();
+                printf("> %s - %s\n", m.artist.c_str(), m.name.c_str());
+                bell::bellGlobalLogger->info(
+                    "main", 0, "3ds", "heap usado %u KB, libre %u KB",
+                    (unsigned)mi.uordblks / 1024, (unsigned)mi.fordblks / 1024);
+            }
 
             gfxFlushBuffers();
             gfxSwapBuffers();
             gspWaitForVBlank();
         }
 
-        // salida: parar sesion y player antes de tirar los servicios
         sessionUp = false;
         player.reset();
         zc.stop();

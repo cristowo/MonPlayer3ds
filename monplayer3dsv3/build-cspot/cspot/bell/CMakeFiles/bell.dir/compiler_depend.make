@@ -2884,6 +2884,7 @@ cspot/bell/CMakeFiles/bell.dir/main/io/TLSSocket.o: /mnt/c/Users/crist/Desktop/c
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/vector \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/ctype.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/errno.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/fcntl.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/limits.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/locale.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/machine/_default_types.h \
@@ -2904,6 +2905,7 @@ cspot/bell/CMakeFiles/bell.dir/main/io/TLSSocket.o: /mnt/c/Users/crist/Desktop/c
   /opt/devkitpro/devkitARM/arm-none-eabi/include/stdlib.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/string.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/strings.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/_default_fcntl.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/_intsup.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/_locale.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/_pthreadtypes.h \
@@ -2915,12 +2917,14 @@ cspot/bell/CMakeFiles/bell.dir/main/io/TLSSocket.o: /mnt/c/Users/crist/Desktop/c
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/cdefs.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/config.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/errno.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/fcntl.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/features.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/lock.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/reent.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/sched.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/select.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/signal.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/stat.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/stdio.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/string.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/sys/syslimits.h \
@@ -2938,6 +2942,7 @@ cspot/bell/CMakeFiles/bell.dir/main/io/TLSSocket.o: /mnt/c/Users/crist/Desktop/c
   /opt/devkitpro/devkitARM/lib/gcc/arm-none-eabi/15.2.0/include/stdint.h \
   /opt/devkitpro/devkitARM/lib/gcc/arm-none-eabi/15.2.0/include/syslimits.h \
   /opt/devkitpro/libctru/include/arpa/inet.h \
+  /opt/devkitpro/libctru/include/netdb.h \
   /opt/devkitpro/libctru/include/netinet/in.h \
   /opt/devkitpro/libctru/include/sys/select.h \
   /opt/devkitpro/libctru/include/sys/socket.h \
@@ -4441,6 +4446,8 @@ cspot/bell/CMakeFiles/bell.dir/main/utilities/aes.o: /mnt/c/Users/crist/Desktop/
 
 /mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/cspot/cspot/bell/main/io/X509Bundle.cpp:
 
+/opt/devkitpro/devkitARM/arm-none-eabi/include/sys/_default_fcntl.h:
+
 /opt/devkitpro/portlibs/3ds/include/mbedtls/x509_crt.h:
 
 /opt/devkitpro/portlibs/3ds/include/mbedtls/x509_crl.h:
@@ -4592,6 +4599,8 @@ cspot/bell/CMakeFiles/bell.dir/main/utilities/aes.o: /mnt/c/Users/crist/Desktop/
 /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/chrono.h:
 
 /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/atomic_timed_wait.h:
+
+/opt/devkitpro/devkitARM/arm-none-eabi/include/sys/fcntl.h:
 
 /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/array:
 
@@ -5230,6 +5239,8 @@ cspot/bell/CMakeFiles/bell.dir/main/utilities/aes.o: /mnt/c/Users/crist/Desktop/
 /opt/devkitpro/devkitARM/arm-none-eabi/include/sched.h:
 
 /opt/devkitpro/devkitARM/arm-none-eabi/include/unistd.h:
+
+/opt/devkitpro/devkitARM/arm-none-eabi/include/fcntl.h:
 
 /opt/devkitpro/devkitARM/arm-none-eabi/include/wchar.h:
 

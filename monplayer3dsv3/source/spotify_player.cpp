@@ -38,7 +38,11 @@ SpotifyPlayer::SpotifyPlayer(std::shared_ptr<cspot::SpircHandler> handler)
             buffer_->clearBuffer();
             break;
           case ET::FLUSH:
+            buffer_->clearBuffer();
+            break;
           case ET::SEEK:
+            baseMs_ = (uint32_t)std::get<int>(event->data);
+            samplesFed_ = 0;
             buffer_->clearBuffer();
             break;
           case ET::DEPLETED:
@@ -50,8 +54,11 @@ SpotifyPlayer::SpotifyPlayer(std::shared_ptr<cspot::SpircHandler> handler)
             break;
           case ET::TRACK_INFO: {
             auto& info = std::get<cspot::TrackInfo>(event->data);
-            trackName = info.name;
-            trackArtist = info.artist;
+            {
+              std::scoped_lock lk(metaMu_);
+              meta_ = {info.name, info.artist, info.imageUrl};
+            }
+            durationMs = info.duration;
             trackChanged = true;
             break;
           }
@@ -81,8 +88,11 @@ void SpotifyPlayer::runTask() {
     auto* chunk = buffer_->readChunk();
     if (!chunk || chunk->pcmSize == 0) {
       if (playlistEnd_) {
-        handler_->notifyAudioEnded();
         playlistEnd_ = false;
+        // Repeat: al agotarse la cola, nextSong envuelve al principio
+        // (wrap implementado en TrackQueue::skipTrack).
+        if (!(repeatOn() && handler_->nextSong()))
+          handler_->notifyAudioEnded();
       }
       svcSleepThread(10 * 1000 * 1000);
       continue;
@@ -90,9 +100,12 @@ void SpotifyPlayer::runTask() {
 
     if (lastHash != chunk->trackHash) {
       lastHash = chunk->trackHash;
+      baseMs_ = 0;
+      samplesFed_ = 0;
       handler_->notifyAudioReachedPlayback();
     }
 
     sink_.feed(chunk->pcmData, chunk->pcmSize);
+    samplesFed_ += chunk->pcmSize / 4;  // estereo s16
   }
 }

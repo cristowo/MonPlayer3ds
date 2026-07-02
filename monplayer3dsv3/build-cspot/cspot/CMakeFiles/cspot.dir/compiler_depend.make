@@ -4735,6 +4735,7 @@ cspot/CMakeFiles/cspot.dir/src/TrackQueue.o: /mnt/c/Users/crist/Desktop/cursor3d
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/gthr-default.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/gthr.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/messages_members.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/opt_random.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/os_defines.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/arm-none-eabi/armv6k/fpu/bits/time_members.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/array \
@@ -4814,6 +4815,8 @@ cspot/CMakeFiles/cspot.dir/src/TrackQueue.o: /mnt/c/Users/crist/Desktop/cursor3d
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/predefined_ops.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/ptr_traits.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/quoted_string.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/random.h \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/random.tcc \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/range_access.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/ranges_algo.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/bits/ranges_algobase.h \
@@ -4949,6 +4952,7 @@ cspot/CMakeFiles/cspot.dir/src/TrackQueue.o: /mnt/c/Users/crist/Desktop/cursor3d
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/pstl/glue_numeric_defs.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/pstl/pstl_config.h \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/queue \
+  /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/random \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/ranges \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/ratio \
   /opt/devkitpro/devkitARM/arm-none-eabi/include/c++/15.2.0/regex \

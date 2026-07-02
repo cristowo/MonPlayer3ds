@@ -1,0 +1,10 @@
+{
+	"InstallScripts" : 
+	[
+		"/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cmake_install.cmake",
+		"/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/cmake_install.cmake",
+		"/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/cmake_install.cmake",
+		"/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/external/nlohmann_json/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

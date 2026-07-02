@@ -1,0 +1,10 @@
+# Hashes of file build rules.
+590aebbb8528f3d17c8c0463bfa4f556 cspot/CMakeFiles/generate_proto_sources
+b662b9046da034de2611f11c8234449a cspot/nanopb/generator/nanopb_generator.py
+5e609764594e6b1359a55f7d8961610f cspot/nanopb/generator/proto/nanopb_pb2.py
+5e1556c9893dad106df918b4ff14f0b0 cspot/protobuf/authentication.pb.c
+57d755adb96f0144ea1fa4fca76fe820 cspot/protobuf/keyexchange.pb.c
+d2fc8bdc6b71b16c9d0b43e757a6d9e2 cspot/protobuf/login5.pb.c
+11c105f30304696e7d598a09952d7ea8 cspot/protobuf/mercury.pb.c
+2d91e74e5474bf2a6f32989b25793ac7 cspot/protobuf/metadata.pb.c
+99a1d845dfab06b87befc79421111e06 cspot/protobuf/spirc.pb.c

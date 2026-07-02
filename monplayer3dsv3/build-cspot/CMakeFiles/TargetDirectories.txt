@@ -1,0 +1,11 @@
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/CMakeFiles/edit_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/CMakeFiles/rebuild_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/CMakeFiles/generate_proto_sources.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/CMakeFiles/cspot.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/CMakeFiles/edit_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/CMakeFiles/rebuild_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/CMakeFiles/bell.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/CMakeFiles/edit_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/CMakeFiles/rebuild_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/external/nlohmann_json/CMakeFiles/edit_cache.dir
+/mnt/c/Users/crist/Desktop/cursor3ds/monplayer3dsv3/build-cspot/cspot/bell/external/nlohmann_json/CMakeFiles/rebuild_cache.dir

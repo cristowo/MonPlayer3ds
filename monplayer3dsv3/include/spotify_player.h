@@ -20,6 +20,12 @@ class SpotifyPlayer {
   std::string trackName, trackArtist;
   std::atomic<bool> trackChanged{false};
 
+  // Roba la reproduccion del dispositivo activo (movil). false si aun no
+  // se ha visto musica sonando en otro dispositivo.
+  bool takeover() { return handler_->takeoverPlayback(); }
+  // true una vez que esta consola es el dispositivo activo.
+  std::atomic<bool> active{false};
+
  private:
   void runTask();
 

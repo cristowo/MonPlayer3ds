@@ -30,10 +30,14 @@ SpotifyPlayer::SpotifyPlayer(std::shared_ptr<cspot::SpircHandler> handler)
           case ET::PLAYBACK_START:
             warming_ = true;  // se quita cuando haya chunks que reproducir
             playlistEnd_ = false;
+            active = true;
+            buffer_->clearBuffer();
+            break;
+          case ET::DISC:
+            active = false;
             buffer_->clearBuffer();
             break;
           case ET::FLUSH:
-          case ET::DISC:
           case ET::SEEK:
             buffer_->clearBuffer();
             break;
